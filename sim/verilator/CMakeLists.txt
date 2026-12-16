@@ -74,6 +74,7 @@ set(VERILATOR_COMMON_ARGS
     -Wno-UNSIGNED
     -Wno-PINMISSING
     -Wno-UNOPTFLAT
+    -Wno-LATCH
     --x-assign unique
     --x-initial unique
     -DSIMULATION
@@ -301,3 +302,7 @@ target_link_libraries(mixed_precision_cnn_sim PRIVATE onnx_sim_verilated)
 # Pad(constant=0) -> Resize(nearest, 2x) exact match
 add_executable(onnx_resize_pad_sim tb_onnx_resize_pad.cpp)
 target_link_libraries(onnx_resize_pad_sim PRIVATE onnx_sim_verilated)
+
+# ---- Target 22: MNIST Real-Task Demo (batch inference + trace/perf) ----
+add_executable(mnist_infer tb_mnist_infer.cpp)
+target_link_libraries(mnist_infer PRIVATE onnx_sim_verilated)

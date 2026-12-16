@@ -205,6 +205,62 @@ class TestTransformerBlock:
         self.test_tiny_block()
         self.test_generate_vectors()
 
+class TestQwen3Golden:
+    """Test Qwen3 QK-Norm golden path and random weight generator."""
+
+    def test_qk_norm_changes_output(self):
+        from golden.llama_infer_golden import TinyLLaMAGolden
+        rng = np.random.RandomState(7)
+        model = TinyLLaMAGolden(hidden=64, n_q_heads=4, n_kv_heads=2,
+                                head_dim=16, ffn_dim=128, max_seq=16,
+                                rope_base=1000000.0)
+        # Use stronger weights than the tiny default so attention is non-trivial
+        model.Wq = rng.randint(-32, 33, model.Wq.shape).astype(np.int8)
+        model.Wk = rng.randint(-32, 33, model.Wk.shape).astype(np.int8)
+        model.Wv = rng.randint(-32, 33, model.Wv.shape).astype(np.int8)
+        model.Wo = rng.randint(-32, 33, model.Wo.shape).astype(np.int8)
+        model.W_gate = rng.randint(-32, 33, model.W_gate.shape).astype(np.int8)
+        model.W_up = rng.randint(-32, 33, model.W_up.shape).astype(np.int8)
+        model.W_down = rng.randint(-32, 33, model.W_down.shape).astype(np.int8)
+        x = rng.randint(-64, 64, (4, 64)).astype(np.int8)
+
+        y_plain = model.run_block(x)
+        model.q_norm = rng.randint(64, 128, 16).astype(np.int8)
+        model.k_norm = rng.randint(64, 128, 16).astype(np.int8)
+        y_qk = model.run_block(x)
+
+        assert y_qk.shape == x.shape and y_qk.dtype == np.int8
+        assert not np.array_equal(y_plain, y_qk), \
+            "QK-Norm gamma should affect the block output"
+        print("Qwen3 QK-Norm block: PASS")
+
+    def test_qwen3_random_generator(self):
+        import tempfile
+        import subprocess
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+        script = os.path.join(repo, 'python', 'tools', 'qwen3_gen_weights_hf.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.check_call([sys.executable, script, '--random',
+                                   '--outdir', tmp, '--gen-tokens', '2'],
+                                  stdout=subprocess.DEVNULL)
+            weights = os.path.join(tmp, 'weights.bin')
+            assert os.path.getsize(weights) == 181440
+            with open(os.path.join(tmp, 'model_meta.txt')) as f:
+                meta = dict(line.strip().split('=', 1) for line in f if '=' in line)
+            assert meta['arch'] == 'qwen3'
+            assert meta['has_qk_norm'] == '1'
+            assert meta['has_qkv_bias'] == '0'
+            assert float(meta['rope_base']) == 1000000.0
+            with open(os.path.join(tmp, 'golden_tokens.txt')) as f:
+                toks = [int(line) for line in f if line.strip()]
+            assert len(toks) == 2
+            print("Qwen3 random generator: PASS")
+
+    def run_all(self):
+        self.test_qk_norm_changes_output()
+        self.test_qwen3_random_generator()
+
+
 def run_all_tests():
     """Run all golden model tests."""
     print("=" * 60)
@@ -225,6 +281,9 @@ def run_all_tests():
 
     print("\n--- Transformer Block Tests ---")
     TestTransformerBlock().run_all()
+
+    print("\n--- Qwen3 QK-Norm Tests ---")
+    TestQwen3Golden().run_all()
 
     print("\n" + "=" * 60)
     print("ALL TESTS PASSED")

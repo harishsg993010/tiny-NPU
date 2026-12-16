@@ -62,6 +62,10 @@ class TinyLLaMAGolden:
         self.bk = None   # [n_kv_heads, head_dim]
         self.bv = None   # [n_kv_heads, head_dim]
 
+        # QK-Norm (Qwen3): per-head RMSNorm on Q/K, applied before RoPE
+        self.q_norm = None   # [head_dim] gamma
+        self.k_norm = None   # [head_dim] gamma
+
     def run_block(self, x):
         """
         Full LLaMA transformer block forward pass.
@@ -97,6 +101,14 @@ class TinyLLaMAGolden:
                 k_h = clamp_i8(k_h.astype(np.int16) + self.bk[kv_h].astype(np.int16))
             if self.bv is not None:
                 v_h = clamp_i8(v_h.astype(np.int16) + self.bv[kv_h].astype(np.int16))
+
+            # QK-Norm (Qwen3): per-head RMSNorm over head_dim before RoPE
+            if self.q_norm is not None:
+                for s in range(S):
+                    q_h[s] = rmsnorm_fixed(q_h[s], self.q_norm)
+            if self.k_norm is not None:
+                for s in range(S):
+                    k_h[s] = rmsnorm_fixed(k_h[s], self.k_norm)
 
             # Apply RoPE to Q and K
             q_h = rope_fixed(q_h, self.sin_table, self.cos_table, pos_offset=0)
@@ -187,6 +199,8 @@ class TinyLLaMAGolden:
             self.bq = block_w.get('bq', None)
             self.bk = block_w.get('bk', None)
             self.bv = block_w.get('bv', None)
+            self.q_norm = block_w.get('q_norm', None)
+            self.k_norm = block_w.get('k_norm', None)
             x = self.run_block(x)
 
         # Final RMSNorm

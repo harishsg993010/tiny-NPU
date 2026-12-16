@@ -2,7 +2,7 @@
 
 A minimal neural processing unit in SystemVerilog, optimized for learning how NPUs work from the ground up.
 
-Built with fully documented SystemVerilog RTL, two execution modes (LLM Mode for transformer inference and Graph Mode for ONNX models), a complete 128-bit microcode ISA, working GPT-2, LLaMA, Mistral and Qwen2 inference running on real HuggingFace weights, KV-cache optimization, an ONNX compiler supporting Gemm, Conv, Reduce, Exp/Log/Sqrt, Gather, Slice, Concat, BatchNorm, AvgPool, MaxPool, Pad, Resize, Cast and more, FP16 arithmetic (MAC, math LUTs, softmax, layernorm), async dispatch with DMA+GEMM overlap and performance counters, 50-model fuzz testing, and full Verilator simulation with cycle-accurate verification.
+Built with fully documented SystemVerilog RTL, two execution modes (LLM Mode for transformer inference and Graph Mode for ONNX models), a complete 128-bit microcode ISA, working GPT-2, LLaMA, Mistral, Qwen2 and Qwen3 inference running on real HuggingFace weights, KV-cache optimization, an ONNX compiler supporting Gemm, Conv, Reduce, Exp/Log/Sqrt, Gather, Slice, Concat, BatchNorm, AvgPool, MaxPool, Pad, Resize, Cast and more, FP16 arithmetic (MAC, math LUTs, softmax, layernorm), async dispatch with DMA+GEMM overlap and performance counters, 50-model fuzz testing, and full Verilator simulation with cycle-accurate verification.
 
 ### Table of Contents
 
@@ -47,7 +47,7 @@ This is why I built `tiny-npu`.
 >
 > **tiny-npu** is a minimal, fully synthesizable neural processing unit in SystemVerilog, optimized for learning about how NPUs work from the ground up.
 >
-> It supports two execution modes: **LLM Mode** for running real transformer models (GPT-2, LLaMA, Mistral, Qwen2) with a 128-bit microcode ISA, and **Graph Mode** for running ONNX models with a dedicated graph ISA, tensor descriptor table, and 13 hardware engines (GEMM with INT8+FP16 dual MAC, Softmax, Reduce, Math LUT, Gather, Slice, Concat, AvgPool, MaxPool, Pad, Resize Nearest, Cast, plus inline element-wise). Graph Mode includes async dispatch with scoreboard-based DMA+GEMM overlap, hardware performance counters, and FP16 support throughout the pipeline. Both modes share the same compute core and on-chip SRAM.
+> It supports two execution modes: **LLM Mode** for running real transformer models (GPT-2, LLaMA, Mistral, Qwen2, Qwen3) with a 128-bit microcode ISA, and **Graph Mode** for running ONNX models with a dedicated graph ISA, tensor descriptor table, and 13 hardware engines (GEMM with INT8+FP16 dual MAC, Softmax, Reduce, Math LUT, Gather, Slice, Concat, AvgPool, MaxPool, Pad, Resize Nearest, Cast, plus inline element-wise). Graph Mode includes async dispatch with scoreboard-based DMA+GEMM overlap, hardware performance counters, and FP16 support throughout the pipeline. Both modes share the same compute core and on-chip SRAM.
 
 With this motivation in mind, we can strip away the complexity of production-grade accelerators (multi-chip interconnects, HBM controllers, sparsity engines) and focus on the core elements that make neural network inference work in hardware:
 
@@ -61,7 +61,7 @@ With this motivation in mind, we can strip away the complexity of production-gra
 8. **Mixed Precision** - How do INT8 and FP16 datapaths coexist in a dual-MAC processing element, with automatic dtype inference and cast insertion?
 9. **Async Scheduling** - How does a tensor scoreboard enable DMA+GEMM overlap for higher utilization?
 
-The result: a chip that runs real GPT-2, LLaMA, Mistral and Qwen2 weights from HuggingFace through INT8 quantized inference with multi-head attention, and also compiles and executes arbitrary ONNX models end-to-end with INT8 and FP16 support, async DMA+GEMM overlap, and 13 dedicated hardware engines (verified across 50 fuzz-generated random graphs) - all cycle-accurate against Python and C++ golden models.
+The result: a chip that runs real GPT-2, LLaMA, Mistral, Qwen2 and Qwen3 weights from HuggingFace through INT8 quantized inference with multi-head attention, and also compiles and executes arbitrary ONNX models end-to-end with INT8 and FP16 support, async DMA+GEMM overlap, and 13 dedicated hardware engines (verified across 50 fuzz-generated random graphs) - all cycle-accurate against Python and C++ golden models.
 
 # Architecture
 
@@ -120,7 +120,7 @@ The result: a chip that runs real GPT-2, LLaMA, Mistral and Qwen2 weights from H
 
 The NPU supports two execution modes selected via the `REG_EXEC_MODE` register:
 
-- **LLM Mode** (`EXEC_MODE=0`, default) - The microcode controller fetches 128-bit instructions from SRAM, decodes them, and dispatches to 6 independent engines via a scoreboard. Used for transformer inference (GPT-2, LLaMA, Mistral, Qwen2).
+- **LLM Mode** (`EXEC_MODE=0`, default) - The microcode controller fetches 128-bit instructions from SRAM, decodes them, and dispatches to 6 independent engines via a scoreboard. Used for transformer inference (GPT-2, LLaMA, Mistral, Qwen2, Qwen3).
 
 - **Graph Mode** (`EXEC_MODE=1`) - The graph pipeline fetches 128-bit graph ISA instructions from a dedicated program SRAM, looks up tensor descriptors from a 256-entry table, and dispatches to 13 hardware engines with async scheduling (scoreboard-based DMA+GEMM overlap in OVERLAP mode, or serialized in SERIAL mode). Supports INT8 and FP16 datatypes with automatic cast insertion. Engines: GEMM (dual INT8/FP16 MAC), Softmax, Reduce (Sum/Max/Mean), Math (Exp/Log/Sqrt/Rsqrt via INT8 and FP16 LUTs), Gather, Slice, Concat, AvgPool2D, MaxPool2D, Pad, Resize Nearest, Cast, and inline element-wise ops. Used for ONNX model inference.
 
@@ -362,6 +362,7 @@ LLM Mode is the original execution path, designed for transformer model inferenc
 | LLaMA (MicroLlama) | RMSNorm, GQA, RoPE, SwiGLU | Grouped-query attention, rotary embeddings |
 | Mistral-300M | Same as LLaMA | Identical tensor naming |
 | Qwen2-0.5B | Same as LLaMA + QKV bias | Tied embeddings, bias via VEC_ADD |
+| Qwen3-0.6B | Same as LLaMA + QK-Norm | Per-head RMSNorm on Q/K before RoPE, no QKV bias, tied embeddings, RoPE theta=1e6 |
 
 All models use INT8 quantization and produce **bit-exact** logits compared to the C++ golden model.
 
@@ -794,6 +795,7 @@ Key compiler decisions:
 - **Cast insertion**: Automatically inserts OP_G_CAST instructions where producer dtype != consumer expected dtype
 - **Memory planner**: First-fit allocator with liveness analysis. Tensors are freed after their last use and memory is reclaimed for subsequent allocations. In-place operations (e.g., ReLU) transfer the allocation from input to output to prevent premature reuse. `--no-reuse` flag disables reuse for debugging.
 - **SRAM tracking**: The compiler tracks which tensors are "live" in SRAM to avoid redundant DMA loads
+- **Real input injection**: `--input-npy <file.npy>` uses a real float32 sample for input quantization calibration and golden computation instead of the default random input. The compiler also writes `io_meta.txt` with the input DDR address/size and output DDR address/size, allowing a testbench to inject new samples at runtime and read back NPU outputs without recompiling.
 
 # Inference Demo
 
@@ -825,6 +827,31 @@ tiny-npu runs real GPT-2 inference, not a toy example. Here's what happens end-t
 | Vocabulary | 256 | Byte-level (first 256 LLaMA tokens) |
 | Max sequence | 16 | Fits in 64KB SRAM with all weights |
 | Quantization | INT8 | Per-tensor symmetric, shift=2 (K=64), shift=7 (K=16), shift=2 (K=128) |
+
+### Qwen3 Model Configuration
+
+| Parameter | Value | Notes |
+|-----------|-------|-------|
+| Hidden dimension | 64 | First 64 of Qwen3-0.6B's 1024 |
+| Layers | 4 | First 4 of Qwen3-0.6B's 28 |
+| Q attention heads | 4 | 4 heads x 16 head_dim = 64 hidden |
+| KV attention heads | 2 | Grouped-Query Attention (GQA ratio = 2) |
+| Head dimension | 16 | With RoPE and QK-Norm |
+| FFN dimension | 128 | SwiGLU (gate + up + down projections) |
+| Vocabulary | 256 | Byte-level (first 256 Qwen3 tokens) |
+| QK-Norm | Yes | Per-head RMSNorm on Q/K before RoPE (uses existing RMSNorm engine) |
+| QKV bias | No | Removed relative to Qwen2 |
+| Tied embeddings | Yes | lm_head reuses embed_tokens weights |
+| RoPE theta | 1,000,000 | Sin/cos tables generated with `rope_base=1000000` |
+| Quantization | INT8 | Same as LLaMA |
+
+Qwen3 uses the LLaMA pipeline (RMSNorm, RoPE, GQA, SwiGLU) with two changes: **QK-Norm**
+applies a per-head RMSNorm to the Q and K projections before RoPE (for attention logit
+stability), and the Qwen2 QKV bias is removed. QK-Norm reuses the existing
+`rmsnorm_engine` with `length=HEAD_DIM`: the microcode issues one RMSNorm instruction per
+row and per head, reading `q_norm`/`k_norm` gammas from SRAM1. The model layout appends
+these two `[HEAD_DIM]` gamma vectors after the QKV bias region, and `model_meta.txt`
+switches the C++ demo between legacy LLaMA/Qwen2 layout and Qwen3 layout.
 
 ### Qwen2 Model Configuration
 
@@ -933,6 +960,7 @@ This builds 21 simulation targets:
 | 19 | `onnx_fp16_smoke_sim` | Graph | FP16 GEMM + math pipeline smoke test |
 | 20 | `mixed_precision_cnn_sim` | Graph | Mixed INT8/FP16 CNN with dtype transitions |
 | 21 | `onnx_resize_pad_sim` | Graph | Pad + Resize nearest engine test |
+| 22 | `mnist_infer` | Graph | Real-task MNIST batch inference + trace/perf capture |
 
 ### Run Unit Tests (LLM Mode)
 
@@ -1042,7 +1070,35 @@ cd ../../sim/verilator/build
 ./llama_demo_infer --datadir qwen_demo_data
 ```
 
-Expected output:
+**HuggingFace Qwen3-0.6B weights** (requires `huggingface_hub`, `safetensors`, `torch`):
+
+Qwen3 adds QK-Norm (per-head RMSNorm on Q and K before RoPE), removes QKV bias, and uses
+a large RoPE theta. The generator writes `model_meta.txt` so the same `llama_demo_infer`
+testbench runs the Qwen3 dataflow with QK-Norm enabled. A synthetic `--random` mode is
+also available for offline tests.
+
+```bash
+cd python/tools
+python3 qwen3_gen_weights_hf.py --outdir ../../sim/verilator/build/qwen3_demo_data
+
+# Offline/synthetic Qwen3-structured weights
+python3 qwen3_gen_weights_hf.py --random --outdir ../../sim/verilator/build/qwen3_demo_data
+
+cd ../../sim/verilator/build
+./llama_demo_infer --datadir qwen3_demo_data
+```
+
+Expected output (random weights example):
+```
+Loaded weights: 181440 bytes ...
+  Arch: qwen3  RoPE base: 1e+06
+  QKV bias: disabled  QK-Norm: ENABLED
+  Step  0: npu_tok=  8 gold_tok=  8 logit_max_err=0 EXACT
+  ...
+  LLAMA DEMO: PASS
+```
+
+Expected output (LLaMA/Qwen2):
 ```
   Step  0: npu_tok=160 gold_tok=160 logit_max_err=0 EXACT
   Step  1: npu_tok=172 gold_tok=172 logit_max_err=0 EXACT
@@ -1159,6 +1215,52 @@ python3 python/onnx_compiler/compile.py --model models/mixed_precision_cnn_test.
 cd sim/verilator/build && ./mixed_precision_cnn_sim --datadir graph_mixed_cnn && cd ../../..
 ```
 
+### Run Real-Task MNIST Demo (Graph Mode)
+
+This end-to-end teaching demo trains a tiny MLP on 8x8 MNIST, compiles it with the ONNX
+compiler, runs real samples through the NPU Graph Mode pipeline, verifies bit-exact
+logits against a Python INT8 reference, compares accuracy with an FP32 baseline, and
+generates an HTML report with a cycle-accurate instruction timeline:
+
+```bash
+# 1. Download MNIST (cached under build/mnist_data), train QAT MLP, export ONNX,
+#    compute INT8 reference, and compile Graph Mode artifacts
+python3 python/demos/mnist/prepare_mnist_demo.py \
+    --datadir sim/verilator/build/graph_mnist
+
+# 2. Build the batch inference testbench
+cd sim/verilator/build
+cmake --build . --target mnist_infer -j$(nproc)
+
+# 3. Run 200 real test samples (runtime input injection)
+./mnist_infer --datadir graph_mnist
+
+# 4. Generate the HTML teaching report (accuracy, confusion matrix, perf counters, trace)
+cd ../../..
+python3 python/tools/trace_report.py \
+    --datadir sim/verilator/build/graph_mnist \
+    --out sim/verilator/build/graph_mnist/report.html
+```
+
+The training script uses quantization-aware training that mirrors the compiler's exact
+INT8 arithmetic (per-tensor symmetric weights/biases, `(acc + 2^(shift-1)) >> shift`
+requantization, saturating INT8 bias add, ReLU). The exported ONNX weights are integer
+values with max |w| = 127, so the compiler's `scale = amax/127` quantizer is an exact
+identity. The testbench reports per-sample cycles and writes `perf.csv` and `trace.csv`;
+`trace_report.py` renders them into a self-contained HTML report.
+
+Example results (200 eval samples, hidden=160):
+```
+Bit-exact check vs Python INT8 reference: PASS (0 element mismatches)
+NPU accuracy on 200 samples: 89.00%   (FP32 baseline: 96.50%)
+Avg cycles/sample: total=41529  gemm=28334  dma=12272  ew=833
+```
+The simulation is cycle-accurate and takes ~2 minutes for 200 samples; use
+`./mnist_infer --datadir graph_mnist --limit 10` for a quick smoke check. The gap
+between the FP32 baseline and NPU INT8 accuracy is itself a teaching point: the
+compiler's current fixed `shift = ceil(log2 K)` requantizer and per-tensor symmetric
+quantization leave room for the next optimization lab.
+
 ### Run KV Cache Correctness Test
 
 Verifies that KV-cached decode produces bit-exact results vs full-recompute:
@@ -1273,6 +1375,8 @@ Improvements I want to make to the design:
 - [ ] Graph Mode: automatic SRAM tiling for models exceeding 64KB
 - [ ] Graph Mode: binary element-wise ops (Add/Sub/Mul between two runtime tensors)
 - [x] Support for more model architectures (LLaMA, Mistral, Qwen2 with GQA, RoPE, QKV bias)
+- [x] Qwen3 LLM Mode support with per-head QK-Norm before RoPE, RoPE theta=1e6, no QKV bias, tied embeddings
+- [x] Graph Mode real-task MNIST demo with runtime input injection, bit-exact reference check, accuracy comparison, and trace/perf HTML report
 - [x] Graph Mode v1: ONNX compilation and execution (MLP, CNN with im2col)
 - [x] Graph Mode v2: 9 dedicated engines (Reduce, Math LUT, Gather, Slice, Concat, AvgPool2D), BatchNorm lowering, memory planner with reuse, perf counters, 50-model fuzz testing
 
@@ -1383,6 +1487,7 @@ sim/
     tb_onnx_fp16_smoke.cpp   Target 19: FP16 pipeline smoke test
     tb_mixed_precision_cnn.cpp Target 20: Mixed INT8/FP16 CNN test
     tb_onnx_resize_pad.cpp   Target 21: Pad + Resize nearest test
+    tb_mnist_infer.cpp       Target 22: MNIST batch inference + trace/perf capture
     run_demo.sh              Automated demo runner script
 python/
   golden/                  Python golden reference models
@@ -1408,8 +1513,14 @@ python/
     llama_gen_weights_hf.py  Generate LLaMA weights from HuggingFace MicroLlama
     mistral_gen_weights_hf.py Generate LLaMA weights from HuggingFace Mistral-300M
     qwen_gen_weights_hf.py   Generate LLaMA weights from HuggingFace Qwen2-0.5B (QKV bias)
+    qwen3_map.py             Qwen3 config/layout (QK-Norm gamma, RoPE theta, model_meta.txt)
+    qwen3_gen_weights_hf.py  Generate Qwen3 weights from HuggingFace Qwen3-0.6B (QK-Norm)
+    trace_report.py          Graph Mode trace/perf/accuracy HTML report generator
     make_lut.py              LUT initialization file generator
     ucode_asm.py             Microcode assembler
+  demos/
+    mnist/
+      prepare_mnist_demo.py  Train QAT MLP, export ONNX + eval artifacts, compile
   onnx_compiler/           ONNX -> Graph Mode compiler
     __init__.py              Package init
     compile.py               Main compiler: ONNX -> program.bin + tdesc.bin + ddr_image.bin

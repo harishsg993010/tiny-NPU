@@ -240,10 +240,22 @@ class MemoryPlanner:
 # Compiler
 # =========================================================================
 class GraphCompiler:
-    def __init__(self, model_path, use_reuse=True):
+    def __init__(self, model_path, use_reuse=True, input_npy=None):
         self.model = onnx.load(model_path)
         self.model = shape_inference.infer_shapes(self.model)
         self.graph = self.model.graph
+
+        # Optional real input (float32 .npy) used for calibration/golden
+        self.input_fp = None
+        if input_npy is not None:
+            arr = np.load(input_npy)
+            if arr.dtype in (np.float16, np.float64, np.int32, np.int64):
+                arr = arr.astype(np.float32)
+            self.input_fp = arr.astype(np.float32)
+
+        # DDR memory map info for runtime input injection / output readback
+        self.input_info = None
+        self.output_info = None
 
         # Initializer lookup
         self.initializers = {}
@@ -368,14 +380,29 @@ class GraphCompiler:
         input_name = self.graph.input[0].name
         input_shape = self.shapes.get(input_name, (1,))
         input_size = int(np.prod(input_shape))
-        # Quantize input (use small random for testing)
-        np.random.seed(99)
-        input_fp = np.random.randn(*input_shape).astype(np.float32) * 0.5
+        if self.input_fp is not None:
+            if self.input_fp.size != input_size:
+                raise ValueError(
+                    f"input .npy has {self.input_fp.size} elements but model "
+                    f"input '{input_name}' expects {input_size} ({input_shape})")
+            input_fp = self.input_fp.reshape(input_shape)
+            print(f"  Using real input from --input-npy (shape={input_shape})")
+        else:
+            # Quantize input (use small random for testing)
+            np.random.seed(99)
+            input_fp = np.random.randn(*input_shape).astype(np.float32) * 0.5
         input_q, input_scale = quantize_int8(input_fp)
         self.quant_scales[input_name] = input_scale
         quant_data[input_name] = input_q
 
         input_ddr_offset = self._alloc_ddr(input_name, input_q.tobytes())
+        self.input_info = {
+            'name': input_name,
+            'ddr_addr': input_ddr_offset,
+            'size': input_size,
+            'shape': list(input_shape),
+            'scale': float(input_scale),
+        }
 
         # 5. Allocate SRAM and create tensor descriptors
         # Process ops to determine what needs to be in SRAM
@@ -462,6 +489,12 @@ class GraphCompiler:
                 list(out_shape), len(out_shape)))
 
             self._emit(encode_instr(OP_G_DMA_STORE, src0=out_id))
+            self.output_info = {
+                'name': output_name,
+                'ddr_addr': DDR_GRAPH_IO_BASE,
+                'size': out_size,
+                'shape': list(out_shape),
+            }
 
         # 8. END instruction
         self._emit(encode_instr(OP_G_END))
@@ -1831,6 +1864,19 @@ class GraphCompiler:
         # golden.npy
         np.save(os.path.join(outdir, 'golden.npy'), golden.astype(np.int8))
 
+        # io_meta.txt - dependency-free key=value for C++ testbenches
+        if self.input_info is not None and self.output_info is not None:
+            io_path = os.path.join(outdir, 'io_meta.txt')
+            with open(io_path, 'w') as f:
+                f.write(f"input_name={self.input_info['name']}\n")
+                f.write(f"input_ddr_addr={self.input_info['ddr_addr']}\n")
+                f.write(f"input_size={self.input_info['size']}\n")
+                f.write(f"input_scale={self.input_info['scale']}\n")
+                f.write(f"output_name={self.output_info['name']}\n")
+                f.write(f"output_ddr_addr={self.output_info['ddr_addr']}\n")
+                f.write(f"output_size={self.output_info['size']}\n")
+            print(f"  Written IO metadata to {io_path}")
+
         # manifest.json
         manifest = {
             'num_instructions': len(self.instructions),
@@ -1841,6 +1887,7 @@ class GraphCompiler:
             'descriptors': [(name, idx) for idx, (name, _) in enumerate(self.tdesc_list)],
             'sram_allocs': {k: {'offset': v[0], 'size': v[1]}
                            for k, v in self.sram_allocs.items()},
+            'io': {'input': self.input_info, 'output': self.output_info},
         }
         manifest_path = os.path.join(outdir, 'manifest.json')
         with open(manifest_path, 'w') as f:
@@ -1854,14 +1901,20 @@ def main():
     parser.add_argument('--outdir', default='build/graph', help='Output directory')
     parser.add_argument('--no-reuse', action='store_true',
                        help='Disable memory planner (use bump allocator)')
+    parser.add_argument('--input-npy', default=None,
+                       help='Optional float32 .npy real input used for '
+                            'quantization calibration and golden computation')
     args = parser.parse_args()
 
     print(f"=== ONNX Compiler ===")
     print(f"Model: {args.model}")
     print(f"Output: {args.outdir}")
     print(f"Memory reuse: {'disabled' if args.no_reuse else 'enabled'}")
+    if args.input_npy:
+        print(f"Input:  {args.input_npy}")
 
-    compiler = GraphCompiler(args.model, use_reuse=not args.no_reuse)
+    compiler = GraphCompiler(args.model, use_reuse=not args.no_reuse,
+                             input_npy=args.input_npy)
     golden = compiler.compile()
 
     print(f"\nCompilation results:")

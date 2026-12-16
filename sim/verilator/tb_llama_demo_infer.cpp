@@ -106,6 +106,9 @@ static const uint16_t S1_LN_F_GAMMA = 0x0E00;  // [64] (final RMSNorm gamma)
 static const uint16_t S1_BIAS_Q     = 0x0E40;  // N_Q_HEADS * [S,HEAD_DIM] = 1024B
 static const uint16_t S1_BIAS_K     = 0x1240;  // N_KV_HEADS * [S,HEAD_DIM] = 512B
 static const uint16_t S1_BIAS_V     = 0x1440;  // N_KV_HEADS * [S,HEAD_DIM] = 512B
+// Qwen3 QK-Norm gamma vectors (SRAM1, after the bias region)
+static const uint16_t S1_Q_NORM     = 0x1640;  // [HEAD_DIM] = 16B
+static const uint16_t S1_K_NORM     = 0x1650;  // [HEAD_DIM] = 16B
 
 // =============================================================================
 // weights.bin layout offsets (must match llama_map.py)
@@ -132,7 +135,26 @@ static const int LN_F_OFFSET    = BLOCKS_OFFSET + N_LAYERS * BLOCK_SIZE_B;   // 
 static const int LN_F_SIZE      = 64;
 static const int LM_HEAD_OFFSET = LN_F_OFFSET + LN_F_SIZE;                   // 164928
 static const int LM_HEAD_SIZE   = VOCAB_SIZE * HIDDEN;                       // 16384
-static const int WEIGHTS_TOTAL  = LM_HEAD_OFFSET + LM_HEAD_SIZE;             // 181312
+static const int WEIGHTS_TOTAL  = LM_HEAD_OFFSET + LM_HEAD_SIZE;             // 181312 (legacy)
+
+// Qwen3 appends q_norm/k_norm gamma vectors after the QKV bias region
+static const int BLK_Q_NORM         = BLOCK_SIZE_B;               // 37120
+static const int BLK_K_NORM         = BLOCK_SIZE_B + HEAD_DIM;    // 37136
+static const int QWEN3_BLOCK_SIZE_B = BLOCK_SIZE_B + 2 * HEAD_DIM; // 37152
+static const int QWEN3_WEIGHTS_TOTAL =
+    BLOCKS_OFFSET + N_LAYERS * QWEN3_BLOCK_SIZE_B + LN_F_SIZE + LM_HEAD_SIZE; // 181440
+
+// Runtime model configuration (defaults = legacy LLaMA/Mistral layout)
+struct ModelConfig {
+    std::string arch = "llama";
+    double rope_base = 10000.0;
+    int block_size = BLOCK_SIZE_B;
+    int weights_total = WEIGHTS_TOTAL;
+    bool has_qkv_bias = false;
+    bool has_qk_norm = false;
+    bool meta_loaded = false;
+};
+static ModelConfig model_cfg;
 
 // =============================================================================
 // Opcodes and Flags (from tb_llama_block.cpp)
@@ -486,8 +508,7 @@ void bias_add_golden(int8_t* data, const int8_t* bias, int S, int head_dim) {
 static int8_t rope_sin_table[MAX_SEQ * HALF_DIM];
 static int8_t rope_cos_table[MAX_SEQ * HALF_DIM];
 
-void build_rope_tables() {
-    const double base = 10000.0;
+void build_rope_tables(double base) {
     for (int pos = 0; pos < MAX_SEQ; pos++) {
         for (int i = 0; i < HALF_DIM; i++) {
             double freq = 1.0 / pow(base, 2.0 * i / HEAD_DIM);
@@ -520,6 +541,8 @@ struct BlockWeights {
     const int8_t* bq;          // [N_Q_HEADS * HEAD_DIM] Q bias
     const int8_t* bk;          // [N_KV_HEADS * HEAD_DIM] K bias
     const int8_t* bv;          // [N_KV_HEADS * HEAD_DIM] V bias
+    const int8_t* q_norm;      // [HEAD_DIM] QK-Norm gamma (Qwen3)
+    const int8_t* k_norm;      // [HEAD_DIM] QK-Norm gamma (Qwen3)
 };
 
 static BlockWeights block_weights[N_LAYERS];
@@ -527,6 +550,30 @@ static const int8_t* wte;          // [VOCAB_SIZE, HIDDEN]
 static const int8_t* ln_f_gamma;   // [HIDDEN]
 static const int8_t* lm_head;      // [VOCAB_SIZE, HIDDEN]
 static bool has_qkv_bias = false;   // true if any bias is nonzero
+static bool has_qk_norm = false;    // true for Qwen3 (QK-Norm before RoPE)
+
+// Load optional model_meta.txt (key=value lines); absent -> legacy LLaMA layout
+bool load_model_meta(const std::string& path) {
+    std::ifstream f(path);
+    if (!f.is_open()) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        size_t pos = line.find('=');
+        if (pos == std::string::npos) continue;
+        std::string key = line.substr(0, pos);
+        std::string val = line.substr(pos + 1);
+        if (key == "arch") model_cfg.arch = val;
+        else if (key == "rope_base") model_cfg.rope_base = std::stod(val);
+        else if (key == "block_size") model_cfg.block_size = std::stoi(val);
+        else if (key == "weights_total") model_cfg.weights_total = std::stoi(val);
+        else if (key == "has_qkv_bias") model_cfg.has_qkv_bias = (std::stoi(val) != 0);
+        else if (key == "has_qk_norm") model_cfg.has_qk_norm = (std::stoi(val) != 0);
+    }
+    model_cfg.meta_loaded = true;
+    return true;
+}
 
 bool load_weights(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -537,8 +584,9 @@ bool load_weights(const std::string& path) {
     f.seekg(0, std::ios::end);
     size_t sz = f.tellg();
     f.seekg(0, std::ios::beg);
-    if ((int)sz != WEIGHTS_TOTAL) {
-        std::cerr << "ERROR: weights.bin size " << sz << " != expected " << WEIGHTS_TOTAL << std::endl;
+    if ((int)sz != model_cfg.weights_total) {
+        std::cerr << "ERROR: weights.bin size " << sz << " != expected "
+                  << model_cfg.weights_total << std::endl;
         return false;
     }
     weights_buf.resize(sz);
@@ -548,7 +596,7 @@ bool load_weights(const std::string& path) {
     wte = weights_buf.data() + WTE_OFFSET;
 
     for (int i = 0; i < N_LAYERS; i++) {
-        int base = BLOCKS_OFFSET + i * BLOCK_SIZE_B;
+        int base = BLOCKS_OFFSET + i * model_cfg.block_size;
         block_weights[i].rms1_gamma = weights_buf.data() + base + BLK_RMS1_GAMMA;
         block_weights[i].wq         = weights_buf.data() + base + BLK_WQ;
         block_weights[i].wk         = weights_buf.data() + base + BLK_WK;
@@ -561,24 +609,42 @@ bool load_weights(const std::string& path) {
         block_weights[i].bq         = weights_buf.data() + base + BLK_BQ;
         block_weights[i].bk         = weights_buf.data() + base + BLK_BK;
         block_weights[i].bv         = weights_buf.data() + base + BLK_BV;
+        if (model_cfg.has_qk_norm) {
+            block_weights[i].q_norm = weights_buf.data() + base + BLK_Q_NORM;
+            block_weights[i].k_norm = weights_buf.data() + base + BLK_K_NORM;
+        } else {
+            block_weights[i].q_norm = nullptr;
+            block_weights[i].k_norm = nullptr;
+        }
     }
 
-    ln_f_gamma = weights_buf.data() + LN_F_OFFSET;
-    lm_head    = weights_buf.data() + LM_HEAD_OFFSET;
+    int ln_f_offset = BLOCKS_OFFSET + N_LAYERS * model_cfg.block_size;
+    int lm_head_offset = ln_f_offset + LN_F_SIZE;
+    ln_f_gamma = weights_buf.data() + ln_f_offset;
+    lm_head    = weights_buf.data() + lm_head_offset;
 
-    // Detect nonzero bias (Qwen2 has QKV bias, LLaMA/Mistral do not)
-    has_qkv_bias = false;
-    for (int i = 0; i < N_LAYERS && !has_qkv_bias; i++) {
-        for (int j = 0; j < N_Q_HEADS * HEAD_DIM; j++)
-            if (block_weights[i].bq[j] != 0) { has_qkv_bias = true; break; }
-        if (!has_qkv_bias)
-            for (int j = 0; j < N_KV_HEADS * HEAD_DIM; j++)
-                if (block_weights[i].bk[j] != 0 || block_weights[i].bv[j] != 0)
-                    { has_qkv_bias = true; break; }
+    has_qk_norm = model_cfg.has_qk_norm;
+
+    // Bias enable: meta overrides, otherwise detect nonzero bias (Qwen2)
+    if (model_cfg.meta_loaded) {
+        has_qkv_bias = model_cfg.has_qkv_bias;
+    } else {
+        has_qkv_bias = false;
+        for (int i = 0; i < N_LAYERS && !has_qkv_bias; i++) {
+            for (int j = 0; j < N_Q_HEADS * HEAD_DIM; j++)
+                if (block_weights[i].bq[j] != 0) { has_qkv_bias = true; break; }
+            if (!has_qkv_bias)
+                for (int j = 0; j < N_KV_HEADS * HEAD_DIM; j++)
+                    if (block_weights[i].bk[j] != 0 || block_weights[i].bv[j] != 0)
+                        { has_qkv_bias = true; break; }
+        }
     }
 
     std::cout << "Loaded weights: " << sz << " bytes from " << path << std::endl;
-    std::cout << "  QKV bias: " << (has_qkv_bias ? "ENABLED" : "disabled") << std::endl;
+    std::cout << "  Arch: " << model_cfg.arch
+              << "  RoPE base: " << model_cfg.rope_base << std::endl;
+    std::cout << "  QKV bias: " << (has_qkv_bias ? "ENABLED" : "disabled")
+              << "  QK-Norm: " << (has_qk_norm ? "ENABLED" : "disabled") << std::endl;
     return true;
 }
 
@@ -688,6 +754,27 @@ int gen_block_microcode(int S, int ucode_addr) {
             encode_instr(OP_VEC, 0x00, ADDR_V_H, ADDR_V_H, bv_sram1,
                          0, S * HEAD_DIM, 0, 0, hi, lo);
             ucode_write(addr++, hi, lo);
+            encode_instr(OP_BARRIER, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo);
+            ucode_write(addr++, hi, lo);
+        }
+
+        // QK-Norm (Qwen3): per-head RMSNorm over HEAD_DIM before RoPE
+        if (has_qk_norm) {
+            for (int row = 0; row < S; row++) {
+                uint16_t addr_q = ADDR_Q_H + row * HEAD_DIM;
+                encode_instr(OP_RMSNORM, 0, addr_q, addr_q, S1_Q_NORM,
+                             0, HEAD_DIM, 0, 0, hi, lo);
+                ucode_write(addr++, hi, lo);
+            }
+            encode_instr(OP_BARRIER, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo);
+            ucode_write(addr++, hi, lo);
+
+            for (int row = 0; row < S; row++) {
+                uint16_t addr_k = ADDR_K_H + row * HEAD_DIM;
+                encode_instr(OP_RMSNORM, 0, addr_k, addr_k, S1_K_NORM,
+                             0, HEAD_DIM, 0, 0, hi, lo);
+                ucode_write(addr++, hi, lo);
+            }
             encode_instr(OP_BARRIER, 0, 0, 0, 0, 0, 0, 0, 0, hi, lo);
             ucode_write(addr++, hi, lo);
         }
@@ -978,6 +1065,14 @@ void load_block_to_srams(int blk_idx, const int8_t* x_data, int S) {
                                (uint8_t)bw.bv[h * HEAD_DIM + d]);
         }
     }
+
+    // SRAM1: QK-Norm gammas (if present, Qwen3)
+    if (has_qk_norm) {
+        for (int j = 0; j < HEAD_DIM; j++) {
+            sram1_write(S1_Q_NORM + j, (uint8_t)bw.q_norm[j]);
+            sram1_write(S1_K_NORM + j, (uint8_t)bw.k_norm[j]);
+        }
+    }
 }
 
 // =============================================================================
@@ -1028,6 +1123,16 @@ void golden_block(const int8_t* x_in, int8_t* x_out, int S, int blk_idx) {
             bias_add_golden(q_h.data(), bw.bq + h * HEAD_DIM, S, HEAD_DIM);
             bias_add_golden(k_h.data(), bw.bk + kv_h * HEAD_DIM, S, HEAD_DIM);
             bias_add_golden(v_h.data(), bw.bv + kv_h * HEAD_DIM, S, HEAD_DIM);
+        }
+
+        // QK-Norm (Qwen3): per-head RMSNorm over HEAD_DIM before RoPE
+        if (has_qk_norm) {
+            for (int r = 0; r < S; r++) {
+                rmsnorm_golden(q_h.data() + r * HEAD_DIM,
+                               q_h.data() + r * HEAD_DIM, HEAD_DIM, bw.q_norm);
+                rmsnorm_golden(k_h.data() + r * HEAD_DIM,
+                               k_h.data() + r * HEAD_DIM, HEAD_DIM, bw.k_norm);
+            }
         }
 
         // Apply RoPE
@@ -1134,11 +1239,12 @@ int main(int argc, char** argv) {
     std::cout << "  datadir=" << datadir << std::endl;
     std::cout << "============================================" << std::endl;
 
-    // Build LUTs
+    // Build LUTs (RoPE tables depend on optional model_meta.txt rope_base)
     build_softmax_luts();
     build_rsqrt_lut();
     build_silu_lut();
-    build_rope_tables();
+    load_model_meta(datadir + "/model_meta.txt");
+    build_rope_tables(model_cfg.rope_base);
 
     // Load weights
     std::string weights_path = datadir + "/weights.bin";
