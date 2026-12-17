@@ -208,6 +208,13 @@ class TestTransformerBlock:
 class TestQwen3Golden:
     """Test Qwen3 QK-Norm golden path and random weight generator."""
 
+    def test_output_projection_preserves_hf_layout(self):
+        from tools.qwen3_gen_weights_hf import slice_o_proj
+        hf_weight = np.array([[1, 2, 3, 4], [5, 6, 7, 8]])
+        attention = np.array([[2, 3]])
+        packed = slice_o_proj(hf_weight, 2, 2, 1, 2)
+        np.testing.assert_array_equal(attention @ packed, [[11, 31]])
+
     def test_qk_norm_changes_output(self):
         from golden.llama_infer_golden import TinyLLaMAGolden
         rng = np.random.RandomState(7)
@@ -257,6 +264,7 @@ class TestQwen3Golden:
             print("Qwen3 random generator: PASS")
 
     def run_all(self):
+        self.test_output_projection_preserves_hf_layout()
         self.test_qk_norm_changes_output()
         self.test_qwen3_random_generator()
 

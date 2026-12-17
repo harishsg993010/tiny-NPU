@@ -270,6 +270,9 @@ module gemm_ctrl
     // =========================================================================
     // Output logic (active-low reset defaults)
     // =========================================================================
+    // Tool version 5.020 reports latches for branch-local temporaries below.
+    // They are assigned before every use and never read outside their branches.
+    /* verilator lint_off LATCH */
     always_comb begin
         // Defaults
         sram_rd_en   = 1'b0;
@@ -435,6 +438,7 @@ module gemm_ctrl
     end
 
     // =========================================================================
+    /* verilator lint_on LATCH */
     // Sequential: command capture, tile setup, counters, buffer loading
     // =========================================================================
     always_ff @(posedge clk or negedge rst_n) begin

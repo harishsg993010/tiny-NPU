@@ -155,6 +155,7 @@ struct IoMeta {
     int input_size = 0;
     uint32_t output_ddr_addr = DDR_GRAPH_IO_BASE;
     int output_size = 0;
+    bool runtime_replaceable = false;
 };
 
 static bool load_io_meta(const std::string& path, IoMeta& io) {
@@ -171,6 +172,7 @@ static bool load_io_meta(const std::string& path, IoMeta& io) {
         else if (key == "input_size") io.input_size = std::stoi(val);
         else if (key == "output_ddr_addr") io.output_ddr_addr = (uint32_t)std::stoul(val);
         else if (key == "output_size") io.output_size = std::stoi(val);
+        else if (key == "input_runtime_replaceable") io.runtime_replaceable = (val == "1");
     }
     return io.input_size > 0 && io.output_size > 0;
 }
@@ -195,7 +197,7 @@ static void handle_dma(int sample_idx) {
     bool     store     = dut->dma_direction; // 1=SRAM->DDR
     bool     strided   = dut->dma_strided;
 
-    if (sample_idx == 0 && g_trace_active) {
+    if (g_trace_active) {
         trace_log(g_cycles - g_trace_cycle_base, dut->graph_pc, dut->graph_last_op,
                   store ? "dma_store" : "dma_load");
     }
@@ -274,8 +276,22 @@ int main(int argc, char** argv) {
     g_num_descs = (int)(g_tdesc.size() / 32);
 
     IoMeta io;
-    if (!load_io_meta(g_datadir + "/io_meta.txt", io)) {
+    try {
+        if (!load_io_meta(g_datadir + "/io_meta.txt", io)) {
+            printf("FAIL: cannot load io_meta.txt\n");
+            return 1;
+        }
+    } catch (const std::exception&) {
         printf("FAIL: cannot load io_meta.txt\n");
+        return 1;
+    }
+    if (!io.runtime_replaceable) {
+        printf("FAIL: graph does not advertise runtime input replacement; regenerate its artifacts\n");
+        return 1;
+    }
+    if (io.input_ddr_addr >= DDR_SIZE || (size_t)io.input_size > DDR_SIZE - io.input_ddr_addr ||
+        io.output_ddr_addr >= DDR_SIZE || (size_t)io.output_size > DDR_SIZE - io.output_ddr_addr) {
+        printf("FAIL: input/output range is outside DDR\n");
         return 1;
     }
     printf("  Program: %d instrs, descriptors: %d\n", g_num_instrs, g_num_descs);
@@ -283,12 +299,13 @@ int main(int argc, char** argv) {
            io.input_ddr_addr, io.input_size, io.output_ddr_addr, io.output_size);
 
     std::vector<uint8_t> samples;
-    if (!read_file_bytes(g_datadir + "/eval_samples.bin", samples) ||
+    if (!read_file_bytes(g_datadir + "/eval_samples.bin", samples) || samples.empty() ||
         samples.size() % io.input_size != 0) {
         printf("FAIL: cannot load eval_samples.bin\n");
         return 1;
     }
-    int num_samples = (int)(samples.size() / io.input_size);
+    const int available_samples = (int)(samples.size() / io.input_size);
+    int num_samples = available_samples;
     if (limit > 0 && limit < num_samples) num_samples = limit;
     printf("  Eval samples: %d (input dim=%d)\n", num_samples, io.input_size);
 
@@ -296,10 +313,13 @@ int main(int argc, char** argv) {
     bool have_labels = read_file_bytes(g_datadir + "/eval_labels.bin", labels) &&
                        (int)labels.size() >= num_samples;
     std::vector<uint8_t> ref_logits;
-    bool have_ref = read_file_bytes(g_datadir + "/int8_ref_logits.bin", ref_logits) &&
-                    (int)ref_logits.size() >= num_samples * io.output_size;
+    if (!read_file_bytes(g_datadir + "/int8_ref_logits.bin", ref_logits) ||
+        ref_logits.size() != (size_t)available_samples * io.output_size) {
+        printf("FAIL: missing or invalid int8_ref_logits.bin\n");
+        return 1;
+    }
     if (have_labels) printf("  Labels: %zu bytes\n", labels.size());
-    if (have_ref) printf("  Reference logits: %zu bytes\n", ref_logits.size());
+    printf("  Reference logits: %zu bytes\n", ref_logits.size());
 
     // Trace output
     if (trace_enabled) {
@@ -443,7 +463,7 @@ int main(int argc, char** argv) {
             total_samples_with_label++;
         }
 
-        if (have_ref) {
+        {
             bool sample_bad = false;
             for (int j = 0; j < io.output_size; j++) {
                 int8_t expected = (int8_t)ref_logits[(size_t)s * io.output_size + j];
@@ -481,14 +501,10 @@ int main(int argc, char** argv) {
 
     printf("\n=== SUMMARY ===\n");
     printf("  Samples: %d\n", num_samples);
-    if (have_ref) {
-        printf("  Bit-exact check vs Python INT8 reference: %s "
-               "(%d element mismatches, %d/%d samples with mismatch)\n",
-               (ref_elem_mismatch == 0 ? "PASS" : "FAIL"),
-               ref_elem_mismatch, ref_sample_mismatch, num_samples);
-    } else {
-        printf("  Bit-exact check: SKIPPED (no int8_ref_logits.bin)\n");
-    }
+    printf("  Bit-exact check vs Python INT8 reference: %s "
+           "(%d element mismatches, %d/%d samples with mismatch)\n",
+           (ref_elem_mismatch == 0 ? "PASS" : "FAIL"),
+           ref_elem_mismatch, ref_sample_mismatch, num_samples);
     if (have_labels && total_samples_with_label > 0) {
         printf("  NPU accuracy on %d samples: %d/%d = %.2f%%\n",
                total_samples_with_label, total_correct, total_samples_with_label,
@@ -500,7 +516,7 @@ int main(int argc, char** argv) {
            (double)sum_dma_cycles / num_samples,
            (double)sum_ew_cycles / num_samples);
 
-    bool pass = (!have_ref) || (ref_elem_mismatch == 0);
+    bool pass = (ref_elem_mismatch == 0);
     printf("  MNIST INFER: %s\n", pass ? "PASS" : "FAIL");
 
     if (tfp) {

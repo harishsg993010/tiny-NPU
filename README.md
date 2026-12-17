@@ -319,7 +319,7 @@ A 3-pass fixed-point softmax:
 2. **Pass 2 - Exp + Sum**: Compute `exp(x - max)` using a 256-entry LUT, accumulate the sum
 3. **Pass 3 - Normalize**: Multiply each exp value by `1/sum` using a reciprocal LUT
 
-Supports an optional **causal mask** flag that masks out future positions for autoregressive attention.
+Supports an optional **causal mask** flag that excludes future positions from the INT8 exponential sum and gives them zero output probability. The INT8 path keeps the original unscaled scores and ROMs; long sums are shifted into the reciprocal ROM range and compensated when writing probabilities. Very small probabilities (including uniform probabilities in a row of 256 entries) can round down to zero in Q0.7.
 
 ### LayerNorm Engine (Engine 2)
 
@@ -364,7 +364,7 @@ LLM Mode is the original execution path, designed for transformer model inferenc
 | Qwen2-0.5B | Same as LLaMA + QKV bias | Tied embeddings, bias via VEC_ADD |
 | Qwen3-0.6B | Same as LLaMA + QK-Norm | Per-head RMSNorm on Q/K before RoPE, no QKV bias, tied embeddings, RoPE theta=1e6 |
 
-All models use INT8 quantization and produce **bit-exact** logits compared to the C++ golden model.
+All demos use INT8 and check full-model logits against the independent Python reference. Regenerate reference artifacts after changing the numerical path or frozen legacy LUTs.
 
 ## Graph Mode (ONNX)
 
@@ -793,9 +793,9 @@ Key compiler decisions:
 - **MaxPool/Pad/Resize lowering**: Direct 1:1 mapping to dedicated engine opcodes
 - **dtype propagation**: Infers tensor dtypes through the graph (INT8 for GEMM outputs, FP16 for Softmax/LayerNorm internals)
 - **Cast insertion**: Automatically inserts OP_G_CAST instructions where producer dtype != consumer expected dtype
-- **Memory planner**: First-fit allocator with liveness analysis. Tensors are freed after their last use and memory is reclaimed for subsequent allocations. In-place operations (e.g., ReLU) transfer the allocation from input to output to prevent premature reuse. `--no-reuse` flag disables reuse for debugging.
+- **Memory planner**: First-fit allocator with liveness analysis. A buffer is released after the last use of both the original tensor and its Reshape/Flatten views. ReLU reuses its input only when neither the source nor its live aliases are needed later; otherwise it writes to a separate allocation. `--no-reuse` disables allocator reuse for debugging.
 - **SRAM tracking**: The compiler tracks which tensors are "live" in SRAM to avoid redundant DMA loads
-- **Real input injection**: `--input-npy <file.npy>` uses a real float32 sample for input quantization calibration and golden computation instead of the default random input. The compiler also writes `io_meta.txt` with the input DDR address/size and output DDR address/size, allowing a testbench to inject new samples at runtime and read back NPU outputs without recompiling.
+- **Real input injection**: `--input-npy <file.npy>` sets the compile-time input and reference sample instead of using random input. For single-input, single-output Gemm/ReLU graphs, `io_meta.txt` advertises `input_runtime_replaceable=1` and provides the DDR addresses, sizes, and input scale. A testbench can then inject already-quantized samples at that scale without recompiling. Convolution currently materializes `im2col` at compile time, so replacing only the raw input is not supported for those graphs.
 
 # Inference Demo
 
@@ -874,7 +874,7 @@ Qwen2 uses the same LLaMA pipeline (RMSNorm, RoPE, GQA, SwiGLU) with two additio
 
 The LLaMA pipeline adds three new engines beyond GPT-2:
 
-- **RMSNorm Engine** - Two-pass RMSNorm: Pass 1 accumulates sum(x^2) with signed squaring and computes inv_rms via rsqrt LUT. Pass 2 applies fused `(x * gamma) * inv_rms >> 16` to preserve full dynamic range.
+- **RMSNorm Engine** - Two-pass RMSNorm: Pass 1 computes the Q16.16 mean square with a 48-cycle divider, scales it by powers of four into the high-precision portion of the rsqrt ROM, and compensates the inverse by powers of two. This prevents address wraparound and preserves small-input precision. Pass 2 applies fused `(x * gamma) * inv_rms >> 16` with a widened intermediate. A zero input produces zero. Regenerate Qwen3 reference artifacts after changes to this numerical path.
 - **RoPE Engine** - Rotary positional encoding applied to Q and K projections. Uses precomputed sin/cos tables in Q1.7 format. Operates on pairs of elements within each head dimension.
 - **SiLU Engine** - SiLU (Swish) activation via 256-entry LUT, used in the SwiGLU FFN gate path.
 
@@ -935,7 +935,7 @@ cmake ..
 cmake --build . -j$(nproc)
 ```
 
-This builds 21 simulation targets:
+This builds 22 simulation targets:
 
 | # | Target | Mode | Description |
 |---|--------|------|-------------|
@@ -963,6 +963,17 @@ This builds 21 simulation targets:
 | 22 | `mnist_infer` | Graph | Real-task MNIST batch inference + trace/perf capture |
 
 ### Run Unit Tests (LLM Mode)
+
+From the repository root, run the numerical/compiler/report regression tests:
+
+```bash
+pip install numpy onnx
+PYTHONPATH=python python3 -m unittest tests.test_review_regressions -v
+```
+
+These tests independently check RMSNorm against its mathematical definition
+(including zero, sparse, scaled, and large vectors), verify ReLU input preservation
+and safe in-place reuse, and check timeline positions and durations.
 
 Targets 1-4 use built-in test vectors and require no external data:
 
@@ -1075,7 +1086,8 @@ cd ../../sim/verilator/build
 Qwen3 adds QK-Norm (per-head RMSNorm on Q and K before RoPE), removes QKV bias, and uses
 a large RoPE theta. The generator writes `model_meta.txt` so the same `llama_demo_infer`
 testbench runs the Qwen3 dataflow with QK-Norm enabled. A synthetic `--random` mode is
-also available for offline tests.
+also available for offline tests, and `--model-id` accepts a local checkpoint directory.
+Regenerate Qwen3 artifacts with the current exporter before running the demo.
 
 ```bash
 cd python/tools
@@ -1093,22 +1105,13 @@ Expected output (random weights example):
 Loaded weights: 181440 bytes ...
   Arch: qwen3  RoPE base: 1e+06
   QKV bias: disabled  QK-Norm: ENABLED
-  Step  0: npu_tok=  8 gold_tok=  8 logit_max_err=0 EXACT
+  ...
+  NPU vs Python full-model logits: max_err=0
   ...
   LLAMA DEMO: PASS
 ```
 
-Expected output (LLaMA/Qwen2):
-```
-  Step  0: npu_tok=160 gold_tok=160 logit_max_err=0 EXACT
-  Step  1: npu_tok=172 gold_tok=172 logit_max_err=0 EXACT
-  Step  2: npu_tok=  2 gold_tok=  2 logit_max_err=0 EXACT
-  Step  3: npu_tok=141 gold_tok=141 logit_max_err=0 EXACT
-
-  LLAMA DEMO: PASS
-```
-
-The NPU hardware produces **bit-exact** logits compared to the C++ golden model (`logit_max_err=0`).
+For LLaMA/Mistral/Qwen2, the Python full-model logits and tokens are also checked. Regenerate the packed weights and reference files with the current exporters before running these demos. Tokens depend on the checkpoint and prompt.
 
 ### Run ONNX Graph Mode Tests
 
@@ -1223,6 +1226,9 @@ logits against a Python INT8 reference, compares accuracy with an FP32 baseline,
 generates an HTML report with a cycle-accurate instruction timeline:
 
 ```bash
+# In addition to the Python requirements, install the Graph Mode and MNIST dependencies
+pip install onnx torchvision
+
 # 1. Download MNIST (cached under build/mnist_data), train QAT MLP, export ONNX,
 #    compute INT8 reference, and compile Graph Mode artifacts
 python3 python/demos/mnist/prepare_mnist_demo.py \
@@ -1246,13 +1252,14 @@ The training script uses quantization-aware training that mirrors the compiler's
 INT8 arithmetic (per-tensor symmetric weights/biases, `(acc + 2^(shift-1)) >> shift`
 requantization, saturating INT8 bias add, ReLU). The exported ONNX weights are integer
 values with max |w| = 127, so the compiler's `scale = amax/127` quantizer is an exact
-identity. The testbench reports per-sample cycles and writes `perf.csv` and `trace.csv`;
-`trace_report.py` renders them into a self-contained HTML report.
+identity. The testbench requires complete reference logits and reports per-sample
+cycles in `perf.csv` and `trace.csv`; `trace_report.py` renders a self-contained HTML
+report and rejects incomplete output files. Regenerate artifacts made by older versions.
 
 Example results (200 eval samples, hidden=160):
 ```
 Bit-exact check vs Python INT8 reference: PASS (0 element mismatches)
-NPU accuracy on 200 samples: 89.00%   (FP32 baseline: 96.50%)
+NPU accuracy on 200 samples: 85.00%   (FP32 baseline: 96.50%)
 Avg cycles/sample: total=41529  gemm=28334  dma=12272  ew=833
 ```
 The simulation is cycle-accurate and takes ~2 minutes for 200 samples; use

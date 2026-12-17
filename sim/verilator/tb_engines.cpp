@@ -320,18 +320,23 @@ bool test_gemm() {
 bool test_softmax() {
     std::cout << "=== Test: Softmax Engine ===" << std::endl;
 
-    const int NUM_TESTS = 20;
+    const int RANDOM_TESTS = 20;
+    const int NUM_TESTS = RANDOM_TESTS + 4;
     const uint16_t SRC_BASE = 0;
     const uint16_t DST_BASE = 512;
     int total_pass = 0;
 
     for (int t = 0; t < NUM_TESTS; t++) {
-        int length = 8 + (t % 9);  // 8..16 elements
+        bool causal_case = t == RANDOM_TESTS || t == RANDOM_TESTS + 1;
+        bool long_case = t >= RANDOM_TESTS + 2;
+        int length = causal_case ? 4 : long_case ? (t == RANDOM_TESTS + 2 ? 255 : 256) : 8 + (t % 9);
 
         // Generate random int8 scores
         std::vector<int8_t> scores(length);
         for (int i = 0; i < length; i++) {
-            if (t == 0)
+            if (causal_case || long_case)
+                scores[i] = t == RANDOM_TESTS ? -128 : 0;
+            else if (t == 0)
                 scores[i] = (int8_t)(i * 8 - 32);  // known pattern
             else
                 scores[i] = (int8_t)((rand() % 256) - 128);
@@ -342,13 +347,13 @@ bool test_softmax() {
             sram0_write(SRC_BASE + i, (uint8_t)scores[i]);
         }
 
-        // Start softmax engine (no causal mask, scale=256 i.e. Q8.8=1.0)
+        // Start softmax engine (scale=256 i.e. Q8.8=1.0).
         dut->softmax_cmd_valid  = 1;
         dut->softmax_length     = length;
         dut->softmax_src_base   = SRC_BASE;
         dut->softmax_dst_base   = DST_BASE;
         dut->softmax_scale      = 256;  // Q8.8 = 1.0
-        dut->softmax_causal_en  = 0;
+        dut->softmax_causal_en  = causal_case;
         dut->softmax_causal_limit = 0;
         tick();
         dut->softmax_cmd_valid = 0;
@@ -382,9 +387,14 @@ bool test_softmax() {
             if (output[i] > 0) has_positive = true;
 
         bool test_ok = all_non_neg && has_positive;
+        if (causal_case)
+            test_ok = output == std::vector<int8_t>{127, 0, 0, 0};
+        // Uniform rows this long round down to zero in the legacy Q0.7 output format.
+        if (long_case)
+            test_ok = all_non_neg && sum == 0;
         if (test_ok) total_pass++;
 
-        if (!test_ok && t < 5) {
+        if (!test_ok && (t < 5 || t >= RANDOM_TESTS)) {
             std::cerr << "  Softmax test " << t << ": FAIL"
                       << " sum=" << sum
                       << " all_non_neg=" << all_non_neg

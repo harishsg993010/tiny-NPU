@@ -1,5 +1,6 @@
 """Reference LLaMA transformer block using fixed-point arithmetic."""
 import numpy as np
+from functools import partial
 from .quant import clamp_i8, requantize
 from .gemm_ref import gemm_int8
 from .softmax_ref import softmax_fixed
@@ -65,6 +66,17 @@ class TinyLLaMAGolden:
         # QK-Norm (Qwen3): per-head RMSNorm on Q/K, applied before RoPE
         self.q_norm = None   # [head_dim] gamma
         self.k_norm = None   # [head_dim] gamma
+        self.normalize = rmsnorm_fixed
+        self.softmax = softmax_fixed
+
+    def use_rtl_tables(self, rsqrt, exp, recip, silu):
+        """Select the actual ROM contents and unscaled INT8 softmax used by RTL."""
+        self.normalize = partial(rmsnorm_fixed, rsqrt_lut=rsqrt)
+        self.softmax = partial(softmax_fixed, attn_scale_shift=0,
+                               exp_lut=exp, recip_lut=recip)
+        self.silu = lambda x: silu[x.view(np.uint8)]
+
+    silu = staticmethod(silu_fixed)
 
     def run_block(self, x):
         """
@@ -78,7 +90,7 @@ class TinyLLaMAGolden:
         # 1. RMSNorm 1
         rms1_out = np.zeros_like(x)
         for s in range(S):
-            rms1_out[s] = rmsnorm_fixed(x[s], self.rms1_gamma)
+            rms1_out[s] = self.normalize(x[s], self.rms1_gamma)
 
         # 2. Multi-head GQA attention with RoPE
         attn = np.zeros((S, self.hidden), dtype=np.int8)
@@ -105,10 +117,10 @@ class TinyLLaMAGolden:
             # QK-Norm (Qwen3): per-head RMSNorm over head_dim before RoPE
             if self.q_norm is not None:
                 for s in range(S):
-                    q_h[s] = rmsnorm_fixed(q_h[s], self.q_norm)
+                    q_h[s] = self.normalize(q_h[s], self.q_norm)
             if self.k_norm is not None:
                 for s in range(S):
-                    k_h[s] = rmsnorm_fixed(k_h[s], self.k_norm)
+                    k_h[s] = self.normalize(k_h[s], self.k_norm)
 
             # Apply RoPE to Q and K
             q_h = rope_fixed(q_h, self.sin_table, self.cos_table, pos_offset=0)
@@ -122,7 +134,7 @@ class TinyLLaMAGolden:
             probs = np.zeros((S, S), dtype=np.int8)
             for s in range(S):
                 causal = np.arange(S) <= s
-                probs[s] = softmax_fixed(scores[s], causal_mask=causal)
+                probs[s] = self.softmax(scores[s], causal_mask=causal)
 
             # Context: P * V
             attn_h = gemm_int8(probs, v_h,
@@ -140,7 +152,7 @@ class TinyLLaMAGolden:
         # 5. RMSNorm 2
         rms2_out = np.zeros_like(x2)
         for s in range(S):
-            rms2_out[s] = rmsnorm_fixed(x2[s], self.rms2_gamma)
+            rms2_out[s] = self.normalize(x2[s], self.rms2_gamma)
 
         # 6. SwiGLU FFN
         # Gate projection
@@ -152,7 +164,7 @@ class TinyLLaMAGolden:
                            scale=self.scale, shift=self.shift_k64)
 
         # SiLU on gate
-        ffn_gate = silu_fixed(ffn_gate)
+        ffn_gate = self.silu(ffn_gate)
 
         # Elementwise multiply (gate * up), requantize with >>7 rounding
         ffn_mul = np.zeros_like(ffn_gate)
@@ -206,7 +218,7 @@ class TinyLLaMAGolden:
         # Final RMSNorm
         x_final = np.zeros_like(x)
         for s in range(x.shape[0]):
-            x_final[s] = rmsnorm_fixed(x[s], ln_f_gamma)
+            x_final[s] = self.normalize(x[s], ln_f_gamma)
 
         # LM head (last token only)
         last_hidden = x_final[-1:, :]  # [1, hidden]

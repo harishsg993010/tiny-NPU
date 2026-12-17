@@ -216,6 +216,8 @@ int main(int argc, char** argv) {
 
     printf("=== ONNX Graph Mode Smoke Test ===\n");
     printf("Data directory: %s\n", g_datadir.c_str());
+    int exit_code = 1;
+    int num_instrs = 0;
 
     dut = new Vonnx_sim_top;
 
@@ -248,15 +250,19 @@ int main(int argc, char** argv) {
         fseek(f, 0, SEEK_END);
         ddr_img_sz = ftell(f);
         fseek(f, 0, SEEK_SET);
-        fread(ddr_mem, 1, std::min(ddr_img_sz, DDR_SIZE), f);
+        size_t got = fread(ddr_mem, 1, std::min(ddr_img_sz, DDR_SIZE), f);
         fclose(f);
+        if (got != ddr_img_sz) {
+            printf("FAIL: incomplete DDR image\n");
+            goto cleanup;
+        }
         printf("  Loaded DDR image: %zu bytes\n", ddr_img_sz);
     } else {
         printf("  No DDR image found (OK for END-only test)\n");
     }
 
     // Load program
-    int num_instrs = load_program(g_datadir + "/program.bin");
+    num_instrs = load_program(g_datadir + "/program.bin");
     if (num_instrs < 0) {
         printf("FAIL: Could not load program\n");
         goto cleanup;
@@ -307,7 +313,7 @@ int main(int argc, char** argv) {
             if (dut->graph_status & 0x4) {
                 printf("  ERROR detected! Status: 0x%08x  PC: %d  LastOp: 0x%02x\n",
                        dut->graph_status, dut->graph_pc, dut->graph_last_op);
-                break;
+                goto cleanup;
             }
         }
 
@@ -356,7 +362,12 @@ int main(int argc, char** argv) {
             fseek(gf, 0, SEEK_END);
             golden_sz = ftell(gf);
             fseek(gf, 0, SEEK_SET);
-            fread(golden.data(), 1, golden_sz, gf);
+            if (!golden_sz || golden_sz > golden.size() ||
+                fread(golden.data(), 1, golden_sz, gf) != golden_sz) {
+                fclose(gf);
+                printf("FAIL: invalid golden.bin\n");
+                goto cleanup;
+            }
             fclose(gf);
 
             // Read manifest to find output location
@@ -379,12 +390,14 @@ int main(int argc, char** argv) {
 
             if (mismatches == 0) {
                 printf("PASS: All %zu bytes match golden!\n", golden_sz);
+                exit_code = 0;
             } else {
                 printf("FAIL: %d mismatches out of %zu bytes\n", mismatches, golden_sz);
             }
         } else {
             printf("  No golden file found - skipping comparison (OK for structural test)\n");
             printf("PASS: Graph execution completed successfully\n");
+            exit_code = 0;
         }
     }
 
@@ -397,5 +410,5 @@ cleanup:
         delete tfp;
     }
     delete dut;
-    return 0;
+    return exit_code;
 }

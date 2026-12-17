@@ -126,7 +126,8 @@ def train_float_baseline(x_train, y_train, x_test, y_test, hidden, epochs, seed=
 # QAT layers (exact integer forward, straight-through gradients)
 # =========================================================================
 def ste_round(x):
-    return x + (torch.round(x) - x).detach()
+    # Match the RTL's add-half then arithmetic shift, including negative ties.
+    return x + (torch.floor(x + 0.5) - x).detach()
 
 
 def ste_clamp(x, lo, hi):
@@ -250,6 +251,8 @@ def main():
     ap.add_argument("--skip-compile", action="store_true",
                     help="Do not run compile.py after preparing artifacts")
     args = ap.parse_args()
+    if args.num_eval <= 0:
+        ap.error('--num-eval must be positive')
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -322,8 +325,8 @@ def main():
         torch_out = model(x_train[:256]).numpy()
     np_out = mlp_int8_ref(x_train[:256].numpy().round().astype(np.int8),
                           W1q, b1q, W2q, b2q)
-    diff = int(np.abs(torch_out.astype(np.int32) - np_out.astype(np.int32)).max())
-    print(f"QAT-vs-compiler INT8 forward max diff: {diff}")
+    np.testing.assert_array_equal(torch_out, np_out,
+                                  err_msg='QAT forward differs from the INT8 reference')
 
     # Full test-set accuracy (INT8 exact arithmetic)
     x_test_np = x_test.numpy().round().astype(np.int8)

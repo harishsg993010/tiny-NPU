@@ -48,24 +48,35 @@ from qwen3_map import (
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from golden.llama_infer_golden import TinyLLaMAGolden
+from golden.layernorm_ref import RSQRT_LUT
+from golden.softmax_ref import EXP_LUT, RECIP_LUT
+from golden.silu_ref import make_silu_lut
+
+
+def load_model_file(repo, filename):
+    """Resolve either a local checkpoint directory or a Hugging Face repo."""
+    if os.path.isdir(repo):
+        path = os.path.join(repo, filename)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+        return path
+    from huggingface_hub import hf_hub_download
+    return hf_hub_download(repo_id=repo, filename=filename)
 
 
 def load_hf_tensors(repo_id):
-    """Download and load a HuggingFace safetensors checkpoint as numpy arrays."""
-    from huggingface_hub import hf_hub_download
-    import torch
+    """Load a safetensors checkpoint as numpy arrays."""
     from safetensors.torch import load_file
 
     try:
-        path = hf_hub_download(repo_id=repo_id, filename="model.safetensors")
+        path = load_model_file(repo_id, "model.safetensors")
         files = [path]
     except Exception:
-        index_path = hf_hub_download(
-            repo_id=repo_id, filename="model.safetensors.index.json")
+        index_path = load_model_file(repo_id, "model.safetensors.index.json")
         with open(index_path) as f:
             index = json.load(f)
         shards = sorted(set(index["weight_map"].values()))
-        files = [hf_hub_download(repo_id=repo_id, filename=s) for s in shards]
+        files = [load_model_file(repo_id, s) for s in shards]
 
     tensors = {}
     for path in files:
@@ -78,8 +89,7 @@ def load_hf_tensors(repo_id):
 
 def load_hf_config(repo_id):
     """Load Qwen3 config.json (returns dims + rope theta)."""
-    from huggingface_hub import hf_hub_download
-    path = hf_hub_download(repo_id=repo_id, filename="config.json")
+    path = load_model_file(repo_id, "config.json")
     with open(path) as f:
         cfg = json.load(f)
     return cfg
@@ -104,8 +114,8 @@ def slice_o_proj(weight, src_head_dim, tgt_n_heads, tgt_head_dim, tgt_hidden):
     for h in range(tgt_n_heads):
         start = h * src_head_dim
         input_indices.extend(range(start, start + tgt_head_dim))
-    wt_sliced = wt[input_indices, :tgt_hidden]
-    return wt_sliced.T
+    # The NPU multiplies attention @ Wo without a transpose flag.
+    return wt[input_indices, :tgt_hidden]
 
 
 def slice_qk_norm(gamma, src_head_dim, tgt_head_dim):
@@ -275,6 +285,9 @@ def run_golden(outdir, wte, blocks_weights, ln_f_gamma, lm_head_w,
         scale=GEMM_SCALE, shift_k64=GEMM_SHIFT, shift_k16=GEMM_SHIFT_K16,
         shift_k128=GEMM_SHIFT_K128, rope_base=rope_base,
     )
+    # Keep the reference independent of RTL files by using the frozen legacy
+    # ROM tables and the formula-derived SiLU table.
+    model.use_rtl_tables(RSQRT_LUT, EXP_LUT, RECIP_LUT, make_silu_lut())
 
     tokens = list(prompt)
     generated = []
@@ -319,7 +332,7 @@ def main():
     ap.add_argument("--gen-tokens", type=int, default=4,
                     help="Number of tokens to generate")
     ap.add_argument("--model-id", default=HF_REPO,
-                    help="HuggingFace model id")
+                    help="Hugging Face model ID or local checkpoint directory")
     ap.add_argument("--random", action="store_true",
                     help="Use synthetic random Qwen3-structured weights")
     ap.add_argument("--seed", type=int, default=42,
@@ -329,6 +342,10 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
     prompt = [int(t) for t in args.prompt.split(",")]
     n_gen = args.gen_tokens
+    if not all(0 <= token < VOCAB_SIZE for token in prompt):
+        ap.error(f'prompt tokens must be in [0, {VOCAB_SIZE})')
+    if n_gen < 1 or len(prompt) + n_gen - 1 > MAX_SEQ:
+        ap.error(f'generation requires at least one step and at most {MAX_SEQ} input tokens per step')
 
     print(f"Config: HIDDEN={HIDDEN} N_Q_HEADS={N_Q_HEADS} N_KV_HEADS={N_KV_HEADS}")
     print(f"        FFN_DIM={FFN_DIM} N_LAYERS={N_LAYERS} VOCAB={VOCAB_SIZE}")
@@ -340,7 +357,7 @@ def main():
         rng = np.random.RandomState(args.seed)
         wte, blocks_weights, ln_f_gamma, lm_head_w = make_random_weights(rng)
     else:
-        print(f"\nDownloading {args.model_id} config + weights...")
+        print(f"\nLoading {args.model_id} config + weights...")
         cfg = load_hf_config(args.model_id)
         hf_dims = {
             "hidden": cfg["hidden_size"],

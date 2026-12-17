@@ -93,7 +93,7 @@ def slice_o_proj(weight, src_head_dim, tgt_n_heads, tgt_head_dim, tgt_hidden):
 
     # Slice: gather selected input dims, take first tgt_hidden output dims
     wt_sliced = wt[input_indices, :tgt_hidden]  # [tgt_hidden, tgt_hidden]
-    return wt_sliced.T  # [tgt_hidden, tgt_hidden] — matches our Wo format
+    return wt_sliced  # [attention input, hidden output] for non-transposed GEMM
 
 
 def extract_weights(tensors):

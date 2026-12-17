@@ -16,6 +16,7 @@
 #include <iostream>
 #include <iomanip>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <cassert>
 #include <cstdlib>
@@ -325,8 +326,8 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
     std::vector<uint16_t> exp_vals(length);
     int32_t exp_sum = 0;
     for (int i = 0; i < length; i++) {
+        if (causal_mask_en && i > causal_limit) continue;
         int8_t s = scores[i];
-        if (causal_mask_en && i > causal_limit) s = -128;
         int16_t diff = (int16_t)s - (int16_t)max_val;
         if (diff < -128) diff = -128;
         if (diff > 127) diff = 127;
@@ -336,14 +337,15 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
     }
 
     if (exp_sum == 0) { memset(output, 0, length); return; }
-    int sum_top8 = (int)((uint16_t)(exp_sum & 0xFFFF) >> 8);
-    if (sum_top8 > 255) sum_top8 = 255;
+    int recip_shift = 0;
+    while (exp_sum > 0xFFFF) { exp_sum >>= 1; ++recip_shift; }
+    int sum_top8 = exp_sum >> 8;
     if (sum_top8 == 0) sum_top8 = 1;
     uint16_t inv_sum = RECIP_LUT[sum_top8];
 
     for (int i = 0; i < length; i++) {
         uint32_t prod = (uint32_t)exp_vals[i] * (uint32_t)inv_sum;
-        int32_t prob = (int32_t)(prod >> 17);
+        int32_t prob = (int32_t)(prod >> (17 + recip_shift));
         if (prob > 127) prob = 127;
         if (prob < 0) prob = 0;
         output[i] = (int8_t)prob;
@@ -365,19 +367,6 @@ void build_rsqrt_lut() {
     }
 }
 
-uint32_t counting_div_unsigned(uint64_t dividend, uint64_t divisor) {
-    uint64_t remainder = dividend;
-    uint32_t quotient = 0;
-    for (int i = 0; i < 32; i++) {
-        quotient <<= 1;
-        if (remainder >= divisor) {
-            remainder -= divisor;
-            quotient |= 1;
-        }
-    }
-    return quotient;
-}
-
 void rmsnorm_golden(const int8_t* input, int8_t* output, int length,
                     const int8_t* gamma) {
     uint32_t sum_sq = 0;
@@ -387,17 +376,20 @@ void rmsnorm_golden(const int8_t* input, int8_t* output, int length,
         sum_sq += sq;
     }
 
-    uint64_t dividend = (uint64_t)sum_sq << 8;
-    uint32_t rms_val = counting_div_unsigned(dividend, (uint64_t)length);
-
-    uint8_t rsqrt_addr = (uint8_t)((rms_val >> 8) & 0xFF);
-    uint16_t inv_rms = RSQRT_LUT[rsqrt_addr];
+    uint64_t mean_q16 = ((uint64_t)sum_sq << 16) / length;
+    uint64_t normalized_mean = mean_q16;
+    unsigned inv_shift = 0;
+    while (normalized_mean != 0 && normalized_mean < (1ULL << 30)) {
+        normalized_mean <<= 2;
+        ++inv_shift;
+    }
+    uint32_t inv_rms = mean_q16 ? ((uint32_t)RSQRT_LUT[normalized_mean >> 24] << inv_shift) : 0;
 
     for (int i = 0; i < length; i++) {
         int8_t x = input[i];
         int8_t g = gamma[i];
         int16_t xg = (int16_t)x * (int16_t)g;
-        int32_t gamma_applied = ((int32_t)xg * (int32_t)(uint32_t)inv_rms) >> 16;
+        int64_t gamma_applied = ((int64_t)xg * inv_rms) >> 16;
         if (gamma_applied > 127) gamma_applied = 127;
         if (gamma_applied < -128) gamma_applied = -128;
         output[i] = (int8_t)gamma_applied;
@@ -1243,7 +1235,19 @@ int main(int argc, char** argv) {
     build_softmax_luts();
     build_rsqrt_lut();
     build_silu_lut();
-    load_model_meta(datadir + "/model_meta.txt");
+    try {
+        load_model_meta(datadir + "/model_meta.txt");
+    } catch (const std::exception& e) {
+        std::cerr << "ERROR: invalid model metadata: " << e.what() << std::endl;
+        return 1;
+    }
+    if (!std::isfinite(model_cfg.rope_base) || model_cfg.rope_base <= 0 ||
+        model_cfg.block_size != (model_cfg.has_qk_norm ? QWEN3_BLOCK_SIZE_B : BLOCK_SIZE_B) ||
+        model_cfg.weights_total != (model_cfg.has_qk_norm ? QWEN3_WEIGHTS_TOTAL : WEIGHTS_TOTAL) ||
+        (model_cfg.arch == "qwen3" && (!model_cfg.has_qk_norm || model_cfg.has_qkv_bias))) {
+        std::cerr << "ERROR: incompatible model metadata" << std::endl;
+        return 1;
+    }
     build_rope_tables(model_cfg.rope_base);
 
     // Load weights
@@ -1265,6 +1269,26 @@ int main(int argc, char** argv) {
     std::string golden_path = datadir + "/golden_tokens.txt";
     std::vector<int> golden_tokens = read_golden_tokens(golden_path);
     bool have_golden = !golden_tokens.empty();
+    const bool verify_full_logits = true;
+    std::vector<int8_t> golden_logits;
+    if (max_new_tokens <= 0 || tokens.size() > MAX_SEQ ||
+        std::any_of(tokens.begin(), tokens.end(), [](int t) { return t < 0 || t >= VOCAB_SIZE; })) {
+        std::cerr << "ERROR: invalid prompt or generation length" << std::endl;
+        return 1;
+    }
+    if (verify_full_logits) {
+        if (max_new_tokens > MAX_SEQ - (int)tokens.size() + 1) {
+            std::cerr << "ERROR: requested generation exceeds the sequence limit" << std::endl;
+            return 1;
+        }
+        std::ifstream f(datadir + "/golden_logits.bin", std::ios::binary);
+        golden_logits.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (golden_logits.size() != golden_tokens.size() * VOCAB_SIZE ||
+            golden_tokens.size() < (size_t)max_new_tokens) {
+            std::cerr << "ERROR: missing or incomplete reference logits/tokens" << std::endl;
+            return 1;
+        }
+    }
     if (have_golden) {
         std::cout << "Golden tokens (" << golden_tokens.size() << "): ";
         for (int t : golden_tokens) std::cout << t << " ";
@@ -1308,6 +1332,8 @@ int main(int argc, char** argv) {
     int total_npu_cycles = 0;
     bool logits_exact = true;
     int max_logit_err_all = 0;
+    int full_logit_max_err = 0;
+    int py_mismatches = 0;
 
     for (int step = 0; step < max_new_tokens; step++) {
         int S = (int)tokens.size();
@@ -1485,9 +1511,19 @@ int main(int argc, char** argv) {
             std::cout << std::endl;
         }
 
-        // Compare with Python golden (informational)
+        // The Python reference covers the complete model for every architecture.
+        if (verify_full_logits) {
+            int step_error = 0;
+            for (int i = 0; i < VOCAB_SIZE; i++) {
+                const int expected = golden_logits[step * VOCAB_SIZE + i];
+                step_error = std::max(step_error, abs((int)logits[i] - expected));
+            }
+            full_logit_max_err = std::max(full_logit_max_err, step_error);
+            std::cout << "    End-to-end Python logit max_err=" << step_error << std::endl;
+        }
         if (have_golden && step < (int)golden_tokens.size()) {
             if (next_tok != golden_tokens[step]) {
+                py_mismatches++;
                 std::cout << "    NOTE: NPU token " << next_tok
                           << " != Python golden " << golden_tokens[step] << std::endl;
             }
@@ -1507,25 +1543,23 @@ int main(int argc, char** argv) {
     std::cout << "  Token IDs: ";
     for (int t : generated_tokens) std::cout << t << " ";
     std::cout << std::endl;
-    std::cout << "  NPU vs C++ golden logits: max_err=" << max_logit_err_all
+    std::cout << "  NPU vs C++ LM-head-only logits: max_err=" << max_logit_err_all
               << (logits_exact ? " (BIT-EXACT)" : " (DRIFT)") << std::endl;
 
     // Compare with Python golden (informational)
     if (have_golden) {
-        int py_mismatches = 0;
         int compare_len = std::min((int)generated_tokens.size(), (int)golden_tokens.size());
-        for (int i = 0; i < compare_len; i++) {
-            if (generated_tokens[i] != golden_tokens[i]) py_mismatches++;
-        }
         std::cout << "  NPU vs Python golden tokens: " << py_mismatches << "/" << compare_len
-                  << " mismatches (informational)" << std::endl;
+                  << (verify_full_logits ? " mismatches" : " mismatches (informational)") << std::endl;
     }
+    if (verify_full_logits)
+        std::cout << "  NPU vs Python full-model logits: max_err=" << full_logit_max_err << std::endl;
 
     std::cout << "  Total NPU cycles: " << total_npu_cycles << std::endl;
     std::cout << "============================================" << std::endl;
 
-    // Pass criterion: logits must be bit-exact with C++ follow-actual golden
-    bool pass = logits_exact;
+    bool pass = logits_exact && (!verify_full_logits ||
+        (generated_tokens.size() == (size_t)max_new_tokens && full_logit_max_err == 0 && py_mismatches == 0));
     std::cout << "  LLAMA DEMO: " << (pass ? "PASS" : "FAIL") << std::endl;
     std::cout << "============================================" << std::endl;
 

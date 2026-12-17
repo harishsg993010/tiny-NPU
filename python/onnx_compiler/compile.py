@@ -402,6 +402,7 @@ class GraphCompiler:
             'size': input_size,
             'shape': list(input_shape),
             'scale': float(input_scale),
+            'runtime_replaceable': False,
         }
 
         # 5. Allocate SRAM and create tensor descriptors
@@ -416,7 +417,7 @@ class GraphCompiler:
         # 6. Liveness analysis for memory reuse
         # Compute last_use[tensor_name] = last op index that reads it
         last_use = {}
-        output_name_graph = self.graph.output[0].name
+        output_names = {out.name for out in self.graph.output}
         for op_idx, op in enumerate(ops):
             for inp_name in op.input:
                 if inp_name not in self.initializers:
@@ -431,7 +432,13 @@ class GraphCompiler:
             if op_type == 'Gemm':
                 self._lower_gemm(op, quant_data, current_data, tensor_shapes)
             elif op_type == 'Relu':
-                self._lower_relu(op, quant_data, current_data, tensor_shapes)
+                # Preserve the source (and any live aliases) when it will be
+                # read again. Graph outputs also remain live until readback.
+                source_addr = self.sram_allocs[op.input[0]][0]
+                inplace = not any(
+                    addr == source_addr and (last_use.get(name, -1) > op_idx or name in output_names)
+                    for name, (addr, _) in self.sram_allocs.items())
+                self._lower_relu(op, quant_data, current_data, tensor_shapes, inplace=inplace)
             elif op_type == 'Conv':
                 self._lower_conv(op, quant_data, current_data, tensor_shapes)
             elif op_type in ('Reshape', 'Flatten'):
@@ -467,14 +474,16 @@ class GraphCompiler:
             else:
                 print(f"WARNING: Unsupported op '{op_type}', skipping")
 
-            # Free tensors whose last use is this op (skip graph output)
-            if self.use_reuse:
-                for inp_name in op.input:
-                    if (inp_name in last_use and
-                        last_use[inp_name] == op_idx and
-                        inp_name != output_name_graph and
-                        inp_name in self.sram_allocs):
-                        self._free_sram(inp_name)
+            # A Reshape/Flatten view can outlive its source tensor name. Free
+            # the owning allocation only after all users of that address finish.
+            if self.mem_planner is not None:
+                expired = {self.sram_allocs[name][0] for name in op.input
+                           if last_use.get(name) == op_idx and name in self.sram_allocs}
+                live = {addr for name, (addr, _) in self.sram_allocs.items()
+                        if last_use.get(name, -1) > op_idx or name in output_names}
+                for owner, (addr, _) in list(self.mem_planner.allocs.items()):
+                    if addr in expired and addr not in live:
+                        self._free_sram(owner)
 
         # 8. DMA_STORE output
         output_name = self.graph.output[0].name
@@ -498,6 +507,14 @@ class GraphCompiler:
 
         # 8. END instruction
         self._emit(encode_instr(OP_G_END))
+
+        # Conservatively advertise raw-DDR input replacement only for graphs
+        # with verified runtime lowering. Conv materializes im2col in the DDR
+        # image at compile time, so a raw input write cannot update it.
+        self.input_info['runtime_replaceable'] = (
+            len(self.graph.input) == 1 and len(self.graph.output) == 1 and
+            input_name in self.sram_live and self.output_info is not None and
+            all(op.op_type in ('Gemm', 'Relu') for op in ops))
 
         # 9. Compute golden output
         golden = self._compute_golden(ops, quant_data, current_data, tensor_shapes)
@@ -618,7 +635,7 @@ class GraphCompiler:
         self.sram_live.add(output_name)
         current_data[output_name] = None  # computed at runtime
 
-    def _lower_relu(self, op, quant_data, current_data, tensor_shapes):
+    def _lower_relu(self, op, quant_data, current_data, tensor_shapes, inplace=False):
         """Lower Relu op."""
         input_name = op.input[0]
         output_name = op.output[0]
@@ -632,16 +649,15 @@ class GraphCompiler:
             self._emit(encode_instr(OP_G_DMA_LOAD, src0=in_id))
             self.sram_live.add(input_name)
 
-        # For in-place RELU, output uses same SRAM as input
-        out_sram = in_sram
         out_size = in_size
+        out_sram = in_sram if inplace else self._alloc_sram(output_name, out_size)
         tensor_shapes[output_name] = in_shape
         self.sram_allocs[output_name] = (out_sram, out_size)
 
         # Transfer planner allocation from input to output so the free loop
         # (which frees the Relu input after this op) won't return the memory
         # to the free list while the aliased output is still live.
-        if self.use_reuse and self.mem_planner is not None:
+        if inplace and self.use_reuse and self.mem_planner is not None:
             if input_name in self.mem_planner.allocs:
                 alloc_entry = self.mem_planner.allocs.pop(input_name)
                 self.mem_planner.allocs[output_name] = alloc_entry
@@ -779,7 +795,9 @@ class GraphCompiler:
         self.sram_allocs[output_name] = (in_sram, in_size)
 
         # Create descriptor with new shape (same SRAM location)
-        in_id = self.tdesc_id.get(input_name)
+        if input_name not in self.sram_live:
+            self._emit(encode_instr(OP_G_DMA_LOAD, src0=self.tdesc_id[input_name]))
+            self.sram_live.add(input_name)
         out_id = self._add_tdesc(output_name, 0, in_sram, in_size,
                                 list(out_shape), len(out_shape))
         self.tdesc_id[output_name] = out_id
@@ -1872,6 +1890,7 @@ class GraphCompiler:
                 f.write(f"input_ddr_addr={self.input_info['ddr_addr']}\n")
                 f.write(f"input_size={self.input_info['size']}\n")
                 f.write(f"input_scale={self.input_info['scale']}\n")
+                f.write(f"input_runtime_replaceable={int(self.input_info['runtime_replaceable'])}\n")
                 f.write(f"output_name={self.output_info['name']}\n")
                 f.write(f"output_ddr_addr={self.output_info['ddr_addr']}\n")
                 f.write(f"output_size={self.output_info['size']}\n")

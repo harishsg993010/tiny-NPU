@@ -1,17 +1,11 @@
 """Reference fixed-point LayerNorm matching RTL layernorm_engine.sv."""
 import numpy as np
+from .legacy_luts import RSQRT_LUT as _LEGACY_RSQRT_LUT
 from .quant import clamp_i8, requantize
 
 def make_rsqrt_lut():
-    """Generate rsqrt LUT matching RTL rsqrt_lut.sv."""
-    lut = np.zeros(256, dtype=np.uint16)
-    for i in range(256):
-        if i == 0:
-            lut[i] = 65535
-        else:
-            val = 65536.0 / np.sqrt(float(i) * 256.0)
-            lut[i] = np.clip(int(round(val)), 0, 65535)
-    return lut
+    """Generate the legacy rsqrt ROM table (kept as an independent reference)."""
+    return np.asarray(_LEGACY_RSQRT_LUT, dtype=np.uint16)
 
 RSQRT_LUT = make_rsqrt_lut()
 

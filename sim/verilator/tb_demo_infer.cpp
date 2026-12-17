@@ -306,8 +306,8 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
     std::vector<uint16_t> exp_vals(length);
     int32_t exp_sum = 0;
     for (int i = 0; i < length; i++) {
+        if (causal_mask_en && i > causal_limit) continue;
         int8_t s = scores[i];
-        if (causal_mask_en && i > causal_limit) s = -128;
         int16_t diff = (int16_t)s - (int16_t)max_val;
         if (diff < -128) diff = -128;
         if (diff > 127) diff = 127;
@@ -317,14 +317,15 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
     }
 
     if (exp_sum == 0) { memset(output, 0, length); return; }
-    int sum_top8 = (int)((uint16_t)(exp_sum & 0xFFFF) >> 8);
-    if (sum_top8 > 255) sum_top8 = 255;
+    int recip_shift = 0;
+    while (exp_sum > 0xFFFF) { exp_sum >>= 1; ++recip_shift; }
+    int sum_top8 = exp_sum >> 8;
     if (sum_top8 == 0) sum_top8 = 1;
     uint16_t inv_sum = RECIP_LUT[sum_top8];
 
     for (int i = 0; i < length; i++) {
         uint32_t prod = (uint32_t)exp_vals[i] * (uint32_t)inv_sum;
-        int32_t prob = (int32_t)(prod >> 17);
+        int32_t prob = (int32_t)(prod >> (17 + recip_shift));
         if (prob > 127) prob = 127;
         if (prob < 0) prob = 0;
         output[i] = (int8_t)prob;

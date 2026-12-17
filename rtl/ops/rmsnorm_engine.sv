@@ -67,23 +67,26 @@ module rmsnorm_engine (
     // Pass 1 accumulation
     // ----------------------------------------------------------------
     logic [31:0] r_sum_sq;       // running sum of x^2 (unsigned, max 128^2 * 64 = 1048576)
-    logic [31:0] r_rms_val;      // E[x^2] = sum_sq / N
 
     // Division: simple restoring divider
     logic [5:0]  div_count;
-    logic [47:0] div_remainder;
-    logic [31:0] div_quotient;
+    logic [15:0] div_remainder;
+    logic [47:0] div_quotient;   // Q16.16 mean square; wide enough for any 16-bit length
+    logic [16:0] div_trial;
+    assign div_trial = {div_remainder, div_quotient[47]};
 
     // ----------------------------------------------------------------
     // rsqrt LUT signals
     // ----------------------------------------------------------------
     logic [7:0]  rsqrt_addr;
     logic [15:0] rsqrt_data;
-    logic [15:0] r_inv_rms;      // Q0.16 from rsqrt LUT
+    logic [31:0] r_inv_rms;      // inverse RMS with 16 fractional bits; may exceed 1
+    logic [47:0] normalized_mean;
+    logic [3:0] inv_shift;
 
-    // Pipeline registers for pass 2
-    logic signed [7:0]  p_input;       // latched input value
-    logic signed [7:0]  p_gamma;       // latched gamma value
+    // Registered SRAM outputs used in pass 2
+    logic signed [7:0]  p_input;
+    logic signed [7:0]  p_gamma;
 
     // ----------------------------------------------------------------
     // rsqrt LUT instantiation
@@ -172,7 +175,7 @@ module rmsnorm_engine (
 
     // ----------------------------------------------------------------
     // Pass 1: Division - compute sum_sq / N
-    // Simple restoring divider, 32 cycles
+    // Simple restoring divider, 48 cycles
     // ----------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -180,41 +183,45 @@ module rmsnorm_engine (
             div_remainder <= '0;
             div_quotient  <= '0;
         end else if (state == S_P1_ACCUM && state_nxt == S_P1_DIVIDE) begin
-            // Initialize division: sum_sq << 8 to get Q8.8 result alignment
-            div_remainder <= 48'(r_sum_sq + 32'(sq_val)) << 8;
-            div_quotient  <= '0;
-            div_count     <= 6'd32;
+            // Divide sum_sq << 16: retain small means and avoid dividend overflow.
+            div_remainder <= '0;
+            div_quotient  <= 48'(r_sum_sq + 32'(sq_val)) << 16;
+            div_count     <= 6'd48;
         end else if (state == S_P1_DIVIDE && div_count > 6'd0) begin
-            div_quotient <= div_quotient << 1;
-            if (div_remainder >= 48'(r_length)) begin
-                div_remainder <= div_remainder - 48'(r_length);
-                div_quotient[0] <= 1'b1;
+            if (div_trial >= {1'b0, r_length}) begin
+                div_remainder <= 16'(div_trial - {1'b0, r_length});
+                div_quotient <= {div_quotient[46:0], 1'b1};
             end else begin
-                div_quotient[0] <= 1'b0;
+                div_remainder <= div_trial[15:0];
+                div_quotient <= {div_quotient[46:0], 1'b0};
             end
             div_count <= div_count - 6'd1;
         end
     end
 
-    // Latch E[x^2] when division completes
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n)
-            r_rms_val <= '0;
-        else if (state == S_P1_DIVIDE && div_count == 6'd1)
-            // Will be ready next cycle when div_count reaches 0
-            r_rms_val <= div_quotient;
-    end
-
     // ----------------------------------------------------------------
     // rsqrt computation
-    // Feed top 8 bits of E[x^2] to rsqrt LUT (same as layernorm)
+    // The shared ROM entry i approximates 65536 / sqrt(i * 256).
+    // Multiply a nonzero mean by powers of four until its ROM index lies
+    // in [64,255]; compensate the reciprocal by the corresponding power
+    // of two. This avoids modulo addressing and preserves small-input precision.
     // ----------------------------------------------------------------
-    assign rsqrt_addr = r_rms_val[15:8];
+    always_comb begin
+        normalized_mean = div_quotient;
+        inv_shift = '0;
+        for (int i = 0; i < 15; i++) begin
+            if (normalized_mean != 0 && normalized_mean < 48'h000040000000) begin
+                normalized_mean = normalized_mean << 2;
+                inv_shift = inv_shift + 4'd1;
+            end
+        end
+        rsqrt_addr = normalized_mean[31:24];
+    end
 
     // Latch rsqrt result
     always_ff @(posedge clk) begin
         if (state == S_RSQRT_LATCH)
-            r_inv_rms <= rsqrt_data;
+            r_inv_rms <= (div_quotient == 0) ? 32'd0 : (32'(rsqrt_data) << inv_shift);
     end
 
     // ----------------------------------------------------------------
@@ -239,20 +246,17 @@ module rmsnorm_engine (
         end
     end
 
-    // Pipeline registers for pass 2 data
-    always_ff @(posedge clk) begin
-        if (state == S_P2_READ) begin
-            p_input <= signed'(sram_rd0_data);
-            p_gamma <= signed'(sram_rd1_data);
-        end
-    end
+    // The synchronous SRAM outputs are already registered. The value requested
+    // in S_P2_READ is available during S_P2_COMPUTE, when the result is written.
+    assign p_input = signed'(sram_rd0_data);
+    assign p_gamma = signed'(sram_rd1_data);
 
     // ----------------------------------------------------------------
     // Pass 2: RMSNorm computation (fused: multiply gamma first)
     // out[i] = (x[i] * gamma[i]) * inv_rms >> 16
     // ----------------------------------------------------------------
     logic signed [15:0] xg;
-    logic signed [31:0] gamma_applied;
+    logic signed [40:0] gamma_applied;
     logic signed [7:0]  norm_result;
 
     always_comb begin
@@ -260,7 +264,7 @@ module rmsnorm_engine (
         xg = 16'(signed'(p_input)) * 16'(signed'(p_gamma));
 
         // Then scale by inv_rms (Q0.16) and shift >> 16
-        gamma_applied = (32'(xg) * 32'(signed'({1'b0, r_inv_rms}))) >>> 16;
+        gamma_applied = (41'(xg) * 41'(signed'({1'b0, r_inv_rms}))) >>> 16;
 
         // Clamp to int8
         if (gamma_applied > 32'sd127)
