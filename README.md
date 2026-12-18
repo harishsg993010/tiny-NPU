@@ -663,10 +663,11 @@ Graph Mode uses a separate 128-bit instruction format optimized for tensor opera
 | 0x11 | `OP_G_DMA_STORE` | DMA | Store tensor from SRAM to DDR (src0 = tensor ID) |
 | 0x12 | `OP_G_DMA_STRIDED` | DMA | Strided DMA (for im2col patterns) |
 | 0x20 | `OP_G_GEMM` | GEMM | Matrix multiply (src0=A, src1=B, dst=C tensor IDs) |
-| 0x30 | `OP_G_EW_ADD` | Inline | Element-wise add with saturation |
-| 0x31 | `OP_G_EW_MUL` | Inline | Element-wise multiply (Q7 fixed-point) |
-| 0x32 | `OP_G_EW_SUB` | Inline | Element-wise subtract with saturation |
+| 0x30 | `OP_G_EW_ADD` | Inline | Saturating INT8 or FP16 add |
+| 0x31 | `OP_G_EW_MUL` | Inline | Q7 INT8 or FP16 multiply |
+| 0x32 | `OP_G_EW_SUB` | Inline | Saturating INT8 or FP16 subtract |
 | 0x38 | `OP_G_RELU` | Inline | ReLU activation (in-place capable) |
+| 0x3B | `OP_G_FP16_LUT` | Inline | Map FP16 elements through a 256-entry FP16 table in `src1` |
 | 0x40 | `OP_G_SOFTMAX` | Softmax | Softmax via the softmax engine |
 | 0x50 | `OP_G_REDUCE_SUM` | Reduce | Sum reduction along axis |
 | 0x51 | `OP_G_REDUCE_MAX` | Reduce | Max reduction along axis |
@@ -1111,9 +1112,110 @@ Loaded weights: 181440 bytes ...
   LLAMA DEMO: PASS
 ```
 
-For LLaMA/Mistral/Qwen2, the Python full-model logits and tokens are also checked. Regenerate the packed weights and reference files with the current exporters before running these demos. Tokens depend on the checkpoint and prompt.
+For LLaMA/Mistral/Qwen2, the Python full-model logits and tokens are also checked. Regenerate the packed weights and reference files with the current exporters before running these demos. Tokens depend on the checkpoint and prompt. Qwen3 exports now pack Q/K and their norm weights in adjacent RoPE pairs, with frequencies based on the source head dimension; regenerate older Qwen3 artifacts as well.
+
+### Run Qwen3.5-0.8B Text Inference
+
+The original Qwen3.5-0.8B checkpoint runs its complete **text path on CPU**;
+images and video are outside this demo. Qwen3.5 mixes gated linear attention
+and full attention, so it cannot be packed into the Qwen3 LLM-mode demo.
+The optional NPU check runs one INT8 tile of the first layer's MLP gate
+projection, using real checkpoint weights and an activation captured during
+text inference. It checks 16 results exactly, separately from CPU generation.
+
+From the repository root (requires Python 3.10+):
+
+```bash
+python3 -m pip install 'transformers==5.3.0' 'torch>=2.7' onnx
+python3 python/tools/qwen35_text_demo.py --prompt 'Say hello' --max-new-tokens 8
+
+cmake -S sim/verilator -B build/sim -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sim --target onnx_smoke_sim -j 4
+python3 python/tools/qwen35_text_demo.py --prompt 'Say hello' --max-new-tokens 8 \
+  --npu-smoke build/sim/onnx_smoke_sim --npu-outdir build/qwen35-gate
+```
+
+The default model is `Qwen/Qwen3.5-0.8B`. For offline use, pass
+`--model /path/to/local/checkpoint --local-files-only`. The CPU path loads FP32
+weights and needs several GB of available RAM.
+
+### Run the Qwen3.5 First-Four-Layer Slice
+
+`qwen35_slice_demo.py` loads only the needed tensors from the original
+safetensors checkpoint. It retains layers 0–3 in order (three Gated DeltaNet
+layers, then one full-attention layer), with 64 hidden channels, 128 MLP
+channels, and the first 256 embedding rows. It takes token IDs and is a
+hardware/architecture regression demo, not a language-quality benchmark.
+
+Use the same dependencies and simulator build commands as above. From the
+repository root:
+
+```bash
+python3 python/tools/qwen35_slice_demo.py --prompt-tokens 1,2,3,4 --check-cache
+python3 python/tools/qwen35_slice_demo.py --prompt-tokens 1,2,3,4 \
+  --npu-smoke build/sim/onnx_smoke_sim
+```
+
+The first command compares cached CPU decoding to full CPU recomputation at
+each step. The second executes all linear-layer projections (`in_proj_qkv`, `in_proj_z`,
+`in_proj_a`, `in_proj_b`, `out_proj`) in each of the three linear-attention
+layers using the NPU simulator. The verified INT8 results are rescaled and
+fed back into generation; convolution, recurrent state, gates, gated RMSNorm,
+full attention, MLP and other operators still run on the CPU. The script
+reports the number of hardware projections and their largest local deviation
+from FP32; greedy token IDs need not agree. This simulator-based comparison
+does not measure hardware speed. Use `--model /path/to/local/checkpoint
+--local-files-only` for an offline checkpoint, as above.
+
+#### Run all four slice layers on the original tiny-NPU
+
+`qwen35_graph_demo.py` uses the existing Graph Mode simulator, 16×16 array,
+DMA and 64 KiB SRAM0. With FP16 arithmetic it runs all four layers: three
+Gated DeltaNet layers followed by one full-attention layer, including all
+projections, causal convolution, recurrent state, partial RoPE, causal softmax, residual
+and MLP updates, final RMSNorm and the tied LM head. Inter-layer state remains
+in SRAM across positions. The host supplies embedding rows; the script compares
+the output logits with the Hugging Face slice.
+
+The 256-entry tensor table is reloaded per program page by the host, while the
+existing 1024-instruction program SRAM is paged without resetting data SRAM.
+This supports up to 32 supplied token positions within the original 64 KiB
+data SRAM; it is a hardware/architecture regression demo, not a language-quality
+or speed benchmark.
+
+```bash
+cmake --build build/sim --target onnx_smoke_sim -j 4
+python3 python/tools/qwen35_graph_demo.py \
+  --checkpoint /path/to/local/checkpoint --simulator build/sim/onnx_smoke_sim \
+  --tokens 1,2,3,4
+```
+
+Use `--layer0` to run only the layer 0 linear-attention block.
+
+#### Host-driven greedy decoding on the original tiny-NPU
+
+`qwen35_graph_decode.py` builds one-step Graph programs for each token position.
+The host C++ testbench looks up the token embedding, writes it to SRAM, runs the
+original Graph RTL, reads the logits and selects the next token. Convolution
+history, recurrent states and the full-attention KV cache remain in SRAM between
+steps. Build the host-driven target and run:
+
+```bash
+cmake --build build/sim --target qwen35_core_sim -j 4
+python3 python/tools/qwen35_graph_decode.py \
+  --checkpoint /path/to/local/checkpoint --simulator build/sim/qwen35_core_sim \
+  --prompt-tokens 1,2,3,4 --max-new-tokens 4
+```
+
+The script checks every step's logits and generated tokens against the Hugging
+Face target slice. Use the Qwen3.5 dependencies above plus `numpy` and `onnx`,
+as for other Graph Mode tests.
 
 ### Run ONNX Graph Mode Tests
+
+The MLP and CNN smoke tests require a complete `golden.bin` matching the
+hardware output size. Pass `--structural-only` explicitly to run without a
+numerical comparison.
 
 Graph Mode tests require generating an ONNX model and compiling it first:
 

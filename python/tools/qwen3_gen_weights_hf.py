@@ -95,15 +95,24 @@ def load_hf_config(repo_id):
     return cfg
 
 
+def rope_channels(src_head_dim, tgt_head_dim):
+    """Gather complete HF rotate_half pairs in adjacent-pair RTL order."""
+    if tgt_head_dim <= 0 or tgt_head_dim % 2 or src_head_dim % 2 or tgt_head_dim > src_head_dim:
+        raise ValueError('Invalid source or target RoPE dimension')
+    half = np.arange(tgt_head_dim // 2)
+    return np.stack((half, half + src_head_dim // 2), axis=1).ravel()
+
+
 def slice_qkv(weight, src_n_heads, src_head_dim, src_hidden,
-              tgt_n_heads, tgt_head_dim, tgt_hidden):
+              tgt_n_heads, tgt_head_dim, tgt_hidden, rotary=False):
     """Slice Q/K/V projection weights to tiny per-head format.
 
     HF weight: [src_n_heads * src_head_dim, src_hidden]  (PyTorch row = output)
     Returns:   [tgt_n_heads, tgt_hidden, tgt_head_dim]
     """
     w = weight.reshape(src_n_heads, src_head_dim, src_hidden)
-    w = w[:tgt_n_heads, :tgt_head_dim, :tgt_hidden]
+    channels = rope_channels(src_head_dim, tgt_head_dim) if rotary else slice(tgt_head_dim)
+    w = w[:tgt_n_heads, channels, :tgt_hidden]
     return np.transpose(w, (0, 2, 1))
 
 
@@ -120,7 +129,7 @@ def slice_o_proj(weight, src_head_dim, tgt_n_heads, tgt_head_dim, tgt_hidden):
 
 def slice_qk_norm(gamma, src_head_dim, tgt_head_dim):
     """Slice per-head QK-Norm gamma [src_head_dim] -> [tgt_head_dim]."""
-    return quantize_gamma(gamma[:tgt_head_dim])
+    return quantize_gamma(gamma[rope_channels(src_head_dim, tgt_head_dim)])
 
 
 def extract_weights(tensors, cfg_dims):
@@ -144,14 +153,14 @@ def extract_weights(tensors, cfg_dims):
 
         q_weight = tensors[f"{prefix}.self_attn.q_proj.weight"]
         q_sliced = slice_qkv(q_weight, hf_n_heads, hf_head_dim, hf_hidden,
-                             N_Q_HEADS, HEAD_DIM, HIDDEN)
+                             N_Q_HEADS, HEAD_DIM, HIDDEN, rotary=True)
         bw['Wq'] = np.zeros((N_Q_HEADS, HIDDEN, HEAD_DIM), dtype=np.int8)
         for h in range(N_Q_HEADS):
             bw['Wq'][h] = quantize_tensor(q_sliced[h])
 
         k_weight = tensors[f"{prefix}.self_attn.k_proj.weight"]
         k_sliced = slice_qkv(k_weight, hf_n_kv_heads, hf_head_dim, hf_hidden,
-                             N_KV_HEADS, HEAD_DIM, HIDDEN)
+                             N_KV_HEADS, HEAD_DIM, HIDDEN, rotary=True)
         bw['Wk'] = np.zeros((N_KV_HEADS, HIDDEN, HEAD_DIM), dtype=np.int8)
         for h in range(N_KV_HEADS):
             bw['Wk'][h] = quantize_tensor(k_sliced[h])
@@ -277,13 +286,13 @@ def pack_weights(outdir, wte, blocks_weights, ln_f_gamma, lm_head_w):
 
 
 def run_golden(outdir, wte, blocks_weights, ln_f_gamma, lm_head_w,
-               prompt, n_gen, rope_base):
+               prompt, n_gen, rope_base, rope_source_head_dim=HEAD_DIM):
     """Run multi-step greedy decode and write golden artifacts."""
     model = TinyLLaMAGolden(
         hidden=HIDDEN, n_q_heads=N_Q_HEADS, n_kv_heads=N_KV_HEADS,
         head_dim=HEAD_DIM, ffn_dim=FFN_DIM, max_seq=MAX_SEQ,
         scale=GEMM_SCALE, shift_k64=GEMM_SHIFT, shift_k16=GEMM_SHIFT_K16,
-        shift_k128=GEMM_SHIFT_K128, rope_base=rope_base,
+        shift_k128=GEMM_SHIFT_K128, rope_base=rope_base, rope_source_head_dim=rope_source_head_dim,
     )
     # Keep the reference independent of RTL files by using the frozen legacy
     # ROM tables and the formula-derived SiLU table.
@@ -350,6 +359,7 @@ def main():
     print(f"Config: HIDDEN={HIDDEN} N_Q_HEADS={N_Q_HEADS} N_KV_HEADS={N_KV_HEADS}")
     print(f"        FFN_DIM={FFN_DIM} N_LAYERS={N_LAYERS} VOCAB={VOCAB_SIZE}")
     rope_base = float(ROPE_BASE)
+    rope_source_head_dim = HEAD_DIM
     print(f"        prompt={prompt} gen_tokens={n_gen} rope_base={rope_base}")
 
     if args.random:
@@ -359,6 +369,8 @@ def main():
     else:
         print(f"\nLoading {args.model_id} config + weights...")
         cfg = load_hf_config(args.model_id)
+        if cfg.get('model_type') != 'qwen3' or cfg.get('rope_scaling'):
+            ap.error('This exporter requires a Qwen3 text checkpoint with standard RoPE')
         hf_dims = {
             "hidden": cfg["hidden_size"],
             "n_heads": cfg["num_attention_heads"],
@@ -366,6 +378,7 @@ def main():
             "head_dim": cfg.get("head_dim", cfg["hidden_size"] // cfg["num_attention_heads"]),
         }
         rope_base = float(cfg.get("rope_theta", rope_base))
+        rope_source_head_dim = hf_dims['head_dim']
 
         tensors = load_hf_tensors(args.model_id)
         print(f"Loaded {len(tensors)} tensors")
@@ -380,11 +393,12 @@ def main():
     write_model_meta(args.outdir, arch=ARCH, rope_base=rope_base,
                      block_size=QWEN3_BLOCK_SIZE,
                      weights_total=QWEN3_WEIGHTS_TOTAL,
-                     has_qkv_bias=0, has_qk_norm=1)
+                     has_qkv_bias=0, has_qk_norm=1,
+                     rope_source_head_dim=rope_source_head_dim)
 
     print("\nRunning golden inference...")
     run_golden(args.outdir, wte, blocks_weights, ln_f_gamma, lm_head_w,
-               prompt, n_gen, rope_base)
+               prompt, n_gen, rope_base, rope_source_head_dim)
 
     print("\nDone. Run: ./llama_demo_infer --datadir", args.outdir)
 

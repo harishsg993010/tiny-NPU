@@ -110,6 +110,24 @@ class TestReluPreservesInputs(unittest.TestCase):
 
 
 class TestWeightExport(unittest.TestCase):
+    def test_qwen3_keeps_source_rotary_pairs_and_frequencies(self):
+        from golden.rope_ref import make_rope_tables, rope_fixed
+        from tools.qwen3_gen_weights_hf import rope_channels, slice_qkv
+        channels = rope_channels(128, 16)
+        np.testing.assert_array_equal(channels, [0, 64, 1, 65, 2, 66, 3, 67,
+                                                4, 68, 5, 69, 6, 70, 7, 71])
+        w = slice_qkv(np.eye(128), 1, 128, 128, 1, 16, 128, rotary=True)
+        x = np.arange(-64, 64, dtype=np.int8)
+        projected = (x @ w[0]).astype(np.int8)
+        theta = 1e6
+        sin, cos = make_rope_tables(3, 16, theta, source_head_dim=128)
+        result = rope_fixed(projected[None, :], sin, cos, pos_offset=2)[0]
+        angles = 2 / theta ** (np.arange(64) / 64)
+        s = np.sin(np.tile(angles, 2))
+        c = np.cos(np.tile(angles, 2))
+        rotated = x * c + np.r_[-x[64:], x[:64]] * s
+        self.assertLessEqual(np.max(np.abs(result - rotated[channels])), 1)
+
     def test_output_projections_follow_source_weight_layout(self):
         from tools import (llama_gen_weights_hf, mistral_gen_weights_hf,
                            qwen_gen_weights_hf, qwen3_gen_weights_hf)
@@ -124,6 +142,23 @@ class TestWeightExport(unittest.TestCase):
 
 
 class TestReshapeLifetime(unittest.TestCase):
+    def test_input_returned_without_overwriting_its_load_descriptor(self):
+        from onnx_compiler.compile import OP_G_DMA_LOAD, OP_G_DMA_STORE
+        import struct
+        for nodes in ([], [helper.make_node('Relu', ['input'], ['unused'])]):
+            with self.subTest(node_count=len(nodes)), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'model.onnx'
+                inp = helper.make_tensor_value_info('input', TensorProto.FLOAT, [1, 2])
+                graph = helper.make_graph(nodes, 'passthrough', [inp], [inp])
+                onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)]), path)
+                compiler = GraphCompiler(path)
+                compiler.compile()
+            targets = {code[0]: struct.unpack_from('<I', compiler.tdesc_list[code[3]][1])[0]
+                       for code in compiler.instructions if code[0] in (OP_G_DMA_LOAD, OP_G_DMA_STORE)}
+            self.assertEqual(targets[OP_G_DMA_LOAD], compiler.input_info['ddr_addr'])
+            self.assertEqual(targets[OP_G_DMA_STORE], compiler.output_info['ddr_addr'])
+            self.assertNotEqual(targets[OP_G_DMA_LOAD], targets[OP_G_DMA_STORE])
+
     def test_view_keeps_source_alive_across_another_gemm(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'model.onnx'

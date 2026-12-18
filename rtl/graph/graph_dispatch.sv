@@ -15,6 +15,7 @@
 module graph_dispatch
     import npu_pkg::*;
     import graph_isa_pkg::*;
+    import fp16_utils_pkg::*;
 #(
     parameter int SRAM0_AW = 16,
     parameter int MAX_CYCLES_PER_OP = 1000000
@@ -209,6 +210,7 @@ module graph_dispatch
     output logic                    graph_busy,
     output logic                    graph_error,
     output logic [7:0]              error_code,
+    output logic                    dbg_instr_valid,
     output logic [15:0]             dbg_pc,
     output logic [7:0]              dbg_last_op
 );
@@ -216,7 +218,7 @@ module graph_dispatch
     // =========================================================================
     // FSM states
     // =========================================================================
-    typedef enum logic [4:0] {
+    typedef enum logic [5:0] {
         GD_IDLE,
         GD_FETCH_WAIT,
         GD_DECODE,
@@ -229,6 +231,10 @@ module graph_dispatch
         GD_EXEC_EW_RD_A,
         GD_EXEC_EW_RD_B,
         GD_EXEC_EW_COMPUTE,
+        GD_EXEC_EW_A_HI,
+        GD_EXEC_EW_B_HI,
+        GD_EXEC_EW_WR_LO,
+        GD_EXEC_EW_WR_HI,
         GD_EXEC_RELU_INIT,
         GD_EXEC_RELU_RD,
         GD_EXEC_RELU_WR,
@@ -261,7 +267,33 @@ module graph_dispatch
     logic [15:0] ew_idx;
     logic [15:0] ew_count;
     logic [7:0]  ew_val_a;
-    logic [7:0]  ew_val_b;
+    logic [7:0]  ew_val_a_hi, ew_val_b_lo, ew_result_hi;
+    logic [15:0] ew_saved_b_offset;
+    wire         ew_fp16 = (r_td0.dtype == DTYPE_FP16);
+    wire         ew_lookup = (r_instr.opcode == OP_G_FP16_LUT);
+    wire         ew_bad_fp16 = (ew_fp16 || ew_lookup || r_td1.dtype == DTYPE_FP16 || r_td2.dtype == DTYPE_FP16) &&
+        (!ew_fp16 || r_td1.dtype != DTYPE_FP16 || r_td2.dtype != DTYPE_FP16 ||
+         r_td0.size_bytes[0] || r_td2.size_bytes != r_td0.size_bytes ||
+         (ew_lookup ? (r_td1.size_bytes != 16'd512) :
+          (r_td1.size_bytes != 16'd2 && r_td1.size_bytes != r_td0.size_bytes)));
+    wire [15:0] ew_offset = ew_fp16 ? (ew_idx << 1) : ew_idx;
+    // Nearest bin indexed by the sign, exponent and top mantissa bits.
+    wire [7:0] ew_lut_index = ew_rd_data + {7'b0, ew_val_a[7] && ew_rd_data[6:0] != 7'h7f};
+    wire [15:0] ew_b_offset = ew_lookup ? {7'b0, ew_lut_index, 1'b0} :
+        ((ew_fp16 && r_td1.size_bytes == 16'd2) ? 16'd0 : ew_offset);
+
+    function automatic logic [15:0] ew_apply_fp16(input logic [15:0] a, b);
+        case (r_instr.opcode)
+            OP_G_EW_ADD: return fp16_add(a, b);
+            OP_G_EW_MUL: return fp16_mul(a, b);
+            OP_G_EW_SUB: return fp16_sub(a, b);
+            OP_G_EW_MIN: return fp16_cmp_gt(a, b) ? b : a;
+            OP_G_EW_MAX: return fp16_cmp_gt(a, b) ? a : b;
+            default:     return b; // table lookup
+        endcase
+    endfunction
+
+    wire [15:0] ew_result = ew_apply_fp16({ew_val_a_hi, ew_val_a}, {ew_rd_data, ew_val_b_lo});
 
     // Which engine we're waiting on
     typedef enum logic [3:0] {
@@ -388,7 +420,8 @@ module graph_dispatch
                     OP_G_EW_MUL,
                     OP_G_EW_SUB,
                     OP_G_EW_MIN,
-                    OP_G_EW_MAX:       state_next = GD_EXEC_EW_INIT;
+                    OP_G_EW_MAX,
+                    OP_G_FP16_LUT:     state_next = GD_EXEC_EW_INIT;
                     OP_G_RELU:         state_next = GD_EXEC_RELU_INIT;
                     OP_G_SOFTMAX:      state_next = GD_EXEC_SOFTMAX;
                     OP_G_REDUCE_SUM,
@@ -426,16 +459,21 @@ module graph_dispatch
             GD_EXEC_CAST:    state_next = GD_WAIT_DONE;
 
             GD_EXEC_EW_INIT: begin
-                if (r_td0.size_bytes == 16'd0)
+                if (ew_bad_fp16)
+                    state_next = GD_ERROR;
+                else if (r_td0.size_bytes == 16'd0)
                     state_next = GD_NEXT;
                 else
                     state_next = GD_EXEC_EW_RD_A;
             end
 
-            GD_EXEC_EW_RD_A: state_next = GD_EXEC_EW_RD_B;
-            GD_EXEC_EW_RD_B: state_next = GD_EXEC_EW_COMPUTE;
+            GD_EXEC_EW_RD_A: state_next = ew_fp16 ? GD_EXEC_EW_A_HI : GD_EXEC_EW_RD_B;
+            GD_EXEC_EW_A_HI: state_next = GD_EXEC_EW_RD_B;
+            GD_EXEC_EW_RD_B: state_next = ew_fp16 ? GD_EXEC_EW_B_HI : GD_EXEC_EW_COMPUTE;
+            GD_EXEC_EW_B_HI: state_next = GD_EXEC_EW_WR_LO;
+            GD_EXEC_EW_WR_LO: state_next = GD_EXEC_EW_WR_HI;
 
-            GD_EXEC_EW_COMPUTE: begin
+            GD_EXEC_EW_COMPUTE, GD_EXEC_EW_WR_HI: begin
                 if (ew_idx >= ew_count - 16'd1)
                     state_next = GD_NEXT;
                 else
@@ -666,7 +704,9 @@ module graph_dispatch
                 sm_cmd_valid = 1'b1;
                 sm_src_base  = r_td0.sram_addr;
                 sm_dst_base  = r_td2.sram_addr;
-                sm_length    = r_td0.size_bytes;
+                // Softmax operates on elements; FP16 descriptors count bytes.
+                sm_length    = r_td0.dtype == DTYPE_FP16
+                    ? {1'b0, r_td0.size_bytes[15:1]} : r_td0.size_bytes;
                 sm_cmd_dtype = r_td0.dtype;
             end
 
@@ -780,13 +820,29 @@ module graph_dispatch
             // Element-wise read A
             GD_EXEC_EW_RD_A: begin
                 ew_rd_en   = 1'b1;
-                ew_rd_addr = r_td0.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
+                ew_rd_addr = r_td0.sram_addr[SRAM0_AW-1:0] + ew_offset[SRAM0_AW-1:0];
+            end
+
+            GD_EXEC_EW_A_HI: begin
+                ew_rd_en   = 1'b1;
+                ew_rd_addr = r_td0.sram_addr[SRAM0_AW-1:0] + ew_offset[SRAM0_AW-1:0] + 1'b1;
             end
 
             // Element-wise read B
             GD_EXEC_EW_RD_B: begin
                 ew_rd_en   = 1'b1;
-                ew_rd_addr = r_td1.sram_addr[SRAM0_AW-1:0] + ew_idx[SRAM0_AW-1:0];
+                ew_rd_addr = r_td1.sram_addr[SRAM0_AW-1:0] + ew_b_offset[SRAM0_AW-1:0];
+            end
+
+            GD_EXEC_EW_B_HI: begin
+                ew_rd_en   = 1'b1;
+                ew_rd_addr = r_td1.sram_addr[SRAM0_AW-1:0] + ew_saved_b_offset[SRAM0_AW-1:0] + 1'b1;
+            end
+
+            GD_EXEC_EW_WR_LO, GD_EXEC_EW_WR_HI: begin
+                ew_wr_en   = 1'b1;
+                ew_wr_addr = r_td2.sram_addr[SRAM0_AW-1:0] + ew_offset[SRAM0_AW-1:0] + SRAM0_AW'(state == GD_EXEC_EW_WR_HI);
+                ew_wr_data = (state == GD_EXEC_EW_WR_LO) ? ew_result[7:0] : ew_result_hi;
             end
 
             // Element-wise compute + write
@@ -849,9 +905,13 @@ module graph_dispatch
             ew_idx      <= '0;
             ew_count    <= '0;
             ew_val_a    <= '0;
-            ew_val_b    <= '0;
+            ew_val_a_hi <= '0;
+            ew_val_b_lo <= '0;
+            ew_result_hi <= '0;
+            ew_saved_b_offset <= '0;
             wait_target <= WAIT_NONE;
             error_code  <= GERR_NONE;
+            dbg_instr_valid <= 1'b0;
             dbg_pc      <= '0;
             dbg_last_op <= '0;
             timeout_cnt <= '0;
@@ -964,6 +1024,7 @@ module graph_dispatch
             end
             // EW cycles
             if (state inside {GD_EXEC_EW_INIT, GD_EXEC_EW_RD_A, GD_EXEC_EW_RD_B,
+                              GD_EXEC_EW_A_HI, GD_EXEC_EW_B_HI, GD_EXEC_EW_WR_LO, GD_EXEC_EW_WR_HI,
                               GD_EXEC_EW_COMPUTE, GD_EXEC_RELU_INIT, GD_EXEC_RELU_RD,
                               GD_EXEC_RELU_WR})
                 perf_ew_cycles <= perf_ew_cycles + 32'd1;
@@ -974,6 +1035,7 @@ module graph_dispatch
             if (state == GD_DECODE && state_next == GD_DECODE)
                 perf_stall_cycles <= perf_stall_cycles + 32'd1;
 
+            dbg_instr_valid <= (state == GD_FETCH_WAIT && instr_valid && instr_in.opcode != OP_G_END);
             case (state)
                 GD_IDLE: begin
                     if (start) begin
@@ -1038,7 +1100,7 @@ module graph_dispatch
                         OP_G_DMA_LOAD, OP_G_DMA_STORE, OP_G_DMA_STRIDED,
                         OP_G_GEMM,
                         OP_G_EW_ADD, OP_G_EW_MUL, OP_G_EW_SUB,
-                        OP_G_EW_MIN, OP_G_EW_MAX,
+                        OP_G_EW_MIN, OP_G_EW_MAX, OP_G_FP16_LUT,
                         OP_G_RELU,
                         OP_G_SOFTMAX,
                         OP_G_REDUCE_SUM, OP_G_REDUCE_MAX, OP_G_REDUCE_MEAN,
@@ -1166,19 +1228,31 @@ module graph_dispatch
 
                 GD_EXEC_EW_INIT: begin
                     ew_idx   <= 16'd0;
-                    ew_count <= r_td0.size_bytes;
+                    ew_count <= ew_fp16 ? (r_td0.size_bytes >> 1) : r_td0.size_bytes;
+                    if (ew_bad_fp16)
+                        error_code <= GERR_SHAPE_MISMATCH;
                 end
 
                 GD_EXEC_EW_RD_A: begin
                     // Read issued combinationally
                 end
 
+                GD_EXEC_EW_A_HI: ew_val_a <= ew_rd_data;
+
                 GD_EXEC_EW_RD_B: begin
-                    ew_val_a <= ew_rd_data;
+                    if (ew_fp16) begin
+                        ew_val_a_hi <= ew_rd_data;
+                        ew_saved_b_offset <= ew_b_offset;
+                    end else begin
+                        ew_val_a <= ew_rd_data;
+                    end
                 end
 
-                GD_EXEC_EW_COMPUTE: begin
-                    ew_val_b <= ew_rd_data;
+                GD_EXEC_EW_B_HI: ew_val_b_lo <= ew_rd_data;
+
+                GD_EXEC_EW_WR_LO: ew_result_hi <= ew_result[15:8];
+
+                GD_EXEC_EW_COMPUTE, GD_EXEC_EW_WR_HI: begin
                     ew_idx <= ew_idx + 16'd1;
                 end
 

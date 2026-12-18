@@ -3,7 +3,7 @@ import numpy as np
 from .quant import clamp_i8
 
 
-def make_rope_tables(max_seq, head_dim, base=10000.0):
+def make_rope_tables(max_seq, head_dim, base=10000.0, source_head_dim=None):
     """
     Generate int8 sin/cos tables for RoPE.
 
@@ -12,12 +12,15 @@ def make_rope_tables(max_seq, head_dim, base=10000.0):
         cos_table: int8 [max_seq, head_dim//2] in Q1.7 format
     """
     half_dim = head_dim // 2
+    source_head_dim = head_dim if source_head_dim is None else source_head_dim
+    if head_dim <= 0 or head_dim % 2 or source_head_dim < head_dim or source_head_dim % 2:
+        raise ValueError('RoPE requires even dimensions with source_head_dim >= head_dim > 0')
     sin_table = np.zeros((max_seq, half_dim), dtype=np.int8)
     cos_table = np.zeros((max_seq, half_dim), dtype=np.int8)
 
     for pos in range(max_seq):
         for i in range(half_dim):
-            freq = 1.0 / (base ** (2.0 * i / head_dim))
+            freq = 1.0 / (base ** (2.0 * i / source_head_dim))
             angle = pos * freq
             # Q1.7: multiply by 128, clamp to [-128, 127]
             sin_val = np.sin(angle) * 128.0

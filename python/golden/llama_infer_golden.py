@@ -14,7 +14,7 @@ class TinyLLaMAGolden:
 
     def __init__(self, hidden=64, n_q_heads=4, n_kv_heads=2, head_dim=16,
                  ffn_dim=128, max_seq=16, scale=1, shift_k64=9, shift_k16=7,
-                 shift_k128=10, rope_base=10000.0):
+                 shift_k128=10, rope_base=10000.0, rope_source_head_dim=None):
         self.hidden = hidden
         self.n_q_heads = n_q_heads
         self.n_kv_heads = n_kv_heads
@@ -29,7 +29,7 @@ class TinyLLaMAGolden:
 
         # Generate RoPE tables
         self.sin_table, self.cos_table = make_rope_tables(
-            max_seq, head_dim, base=rope_base)
+            max_seq, head_dim, base=rope_base, source_head_dim=rope_source_head_dim)
 
         # Initialize random int8 weights
         rng = np.random.RandomState(42)

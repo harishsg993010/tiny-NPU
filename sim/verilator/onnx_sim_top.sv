@@ -78,6 +78,7 @@ module onnx_sim_top
     // --- Debug ---
     output wire  [31:0]        graph_status,
     output wire  [15:0]        graph_pc,
+    output wire                graph_instr_valid,
     output wire  [7:0]         graph_last_op,
     output wire                graph_busy
 );
@@ -819,6 +820,7 @@ module onnx_sim_top
         .graph_busy    (gp_busy),
         .graph_status  (gp_status),
         .graph_pc      (gp_pc),
+        .graph_instr_valid (graph_instr_valid),
         .graph_last_op (gp_last_op)
     );
 

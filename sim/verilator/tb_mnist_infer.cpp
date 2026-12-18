@@ -264,11 +264,14 @@ int main(int argc, char** argv) {
         printf("FAIL: cannot load ddr_image.bin\n");
         return 1;
     }
-    if (!read_file_bytes(g_datadir + "/program.bin", g_program) || g_program.size() % 16 != 0) {
+    if (!read_file_bytes(g_datadir + "/program.bin", g_program) || g_program.empty() ||
+        g_program.size() % 16 != 0 || g_program.size() / 16 > 1024 ||
+        g_program[g_program.size() - 16] != OP_G_END) {
         printf("FAIL: cannot load program.bin\n");
         return 1;
     }
-    if (!read_file_bytes(g_datadir + "/tdesc.bin", g_tdesc) || g_tdesc.size() % 32 != 0) {
+    if (!read_file_bytes(g_datadir + "/tdesc.bin", g_tdesc) || g_tdesc.size() % 32 != 0 ||
+        g_tdesc.size() / 32 > 256) {
         printf("FAIL: cannot load tdesc.bin\n");
         return 1;
     }
@@ -322,9 +325,15 @@ int main(int argc, char** argv) {
     printf("  Reference logits: %zu bytes\n", ref_logits.size());
 
     // Trace output
-    if (trace_enabled) {
-        g_trace_file.open(g_datadir + "/trace.csv");
+    g_trace_file.open(g_datadir + "/trace.csv", std::ios::trunc);
+    if (!g_trace_file) {
+        printf("FAIL: cannot write trace.csv\n");
+        return 1;
+    }
+    if (trace_enabled && trace_sample >= 0 && trace_sample < num_samples) {
         g_trace_file << "cycle,pc,opcode,event\n";
+    } else {
+        g_trace_file.close();
     }
     std::ofstream perf_file(g_datadir + "/perf.csv");
     perf_file << "sample,total_cycles,gemm_cycles,softmax_cycles,dma_cycles,"
@@ -390,27 +399,19 @@ int main(int argc, char** argv) {
         uint64_t cycle_base = g_cycles;
         g_trace_cycle_base = cycle_base;
         dut->scheduler_mode = 0; // SERIAL for deterministic trace
-        dut->prog_len = g_num_instrs + 1;
+        dut->prog_len = g_num_instrs;
         dut->start_pulse = 1;
         tick();
         dut->start_pulse = 0;
 
         bool done = false;
-        int prev_pc = -1;
-        int prev_op = -1;
         int timeout = TIMEOUT_CYCLES;
         while (timeout-- > 0) {
             tick();
 
+            if (g_trace_active && dut->graph_instr_valid)
+                trace_log(g_cycles - cycle_base, dut->graph_pc, dut->graph_last_op, "instr");
             handle_dma(s);
-
-            int pc = (int)dut->graph_pc;
-            int op = (int)dut->graph_last_op;
-            if (g_trace_active && (pc != prev_pc || op != prev_op)) {
-                trace_log(g_cycles - cycle_base, pc, op, "instr");
-                prev_pc = pc;
-                prev_op = op;
-            }
 
             if (dut->graph_done) {
                 done = true;
@@ -425,7 +426,10 @@ int main(int argc, char** argv) {
 
         uint64_t cyc_total = g_cycles - cycle_base;
         if (g_trace_active) {
-            trace_log(g_cycles - cycle_base, dut->graph_pc, dut->graph_last_op, "done");
+            // Fetch signals completion on END without waiting for dispatch.
+            int terminal_pc = done ? g_num_instrs - 1 : dut->graph_pc;
+            int terminal_op = done ? g_program[(size_t)terminal_pc * 16] : dut->graph_last_op;
+            trace_log(cyc_total, terminal_pc, terminal_op, done ? "done" : "error");
             g_trace_active = false;
         }
         if (!done) {

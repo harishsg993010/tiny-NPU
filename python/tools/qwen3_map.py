@@ -48,7 +48,7 @@ HF_FFN_DIM    = 3072
 def write_model_meta(outdir, arch=ARCH, rope_base=ROPE_BASE,
                      block_size=QWEN3_BLOCK_SIZE,
                      weights_total=QWEN3_WEIGHTS_TOTAL,
-                     has_qkv_bias=0, has_qk_norm=1):
+                     has_qkv_bias=0, has_qk_norm=1, rope_source_head_dim=HEAD_DIM):
     """Write model_meta.txt consumed by the C++ demo testbench.
 
     Simple key=value lines keep the testbench dependency-free (no JSON parser).
@@ -57,6 +57,7 @@ def write_model_meta(outdir, arch=ARCH, rope_base=ROPE_BASE,
     lines = [
         f"arch={arch}",
         f"rope_base={rope_base}",
+        f"rope_source_head_dim={rope_source_head_dim}",
         f"block_size={block_size}",
         f"weights_total={weights_total}",
         f"has_qkv_bias={has_qkv_bias}",

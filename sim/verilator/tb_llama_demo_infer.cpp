@@ -149,6 +149,7 @@ static const int QWEN3_WEIGHTS_TOTAL =
 struct ModelConfig {
     std::string arch = "llama";
     double rope_base = 10000.0;
+    int rope_source_head_dim = HEAD_DIM;
     int block_size = BLOCK_SIZE_B;
     int weights_total = WEIGHTS_TOTAL;
     bool has_qkv_bias = false;
@@ -500,10 +501,10 @@ void bias_add_golden(int8_t* data, const int8_t* bias, int S, int head_dim) {
 static int8_t rope_sin_table[MAX_SEQ * HALF_DIM];
 static int8_t rope_cos_table[MAX_SEQ * HALF_DIM];
 
-void build_rope_tables(double base) {
+void build_rope_tables(double base, int source_head_dim) {
     for (int pos = 0; pos < MAX_SEQ; pos++) {
         for (int i = 0; i < HALF_DIM; i++) {
-            double freq = 1.0 / pow(base, 2.0 * i / HEAD_DIM);
+            double freq = 1.0 / pow(base, 2.0 * i / source_head_dim);
             double angle = pos * freq;
             int sv = (int)round(sin(angle) * 128.0);
             int cv = (int)round(cos(angle) * 128.0);
@@ -558,6 +559,7 @@ bool load_model_meta(const std::string& path) {
         std::string val = line.substr(pos + 1);
         if (key == "arch") model_cfg.arch = val;
         else if (key == "rope_base") model_cfg.rope_base = std::stod(val);
+        else if (key == "rope_source_head_dim") model_cfg.rope_source_head_dim = std::stoi(val);
         else if (key == "block_size") model_cfg.block_size = std::stoi(val);
         else if (key == "weights_total") model_cfg.weights_total = std::stoi(val);
         else if (key == "has_qkv_bias") model_cfg.has_qkv_bias = (std::stoi(val) != 0);
@@ -1242,13 +1244,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!std::isfinite(model_cfg.rope_base) || model_cfg.rope_base <= 0 ||
+        model_cfg.rope_source_head_dim < HEAD_DIM || model_cfg.rope_source_head_dim % 2 ||
         model_cfg.block_size != (model_cfg.has_qk_norm ? QWEN3_BLOCK_SIZE_B : BLOCK_SIZE_B) ||
         model_cfg.weights_total != (model_cfg.has_qk_norm ? QWEN3_WEIGHTS_TOTAL : WEIGHTS_TOTAL) ||
         (model_cfg.arch == "qwen3" && (!model_cfg.has_qk_norm || model_cfg.has_qkv_bias))) {
         std::cerr << "ERROR: incompatible model metadata" << std::endl;
         return 1;
     }
-    build_rope_tables(model_cfg.rope_base);
+    build_rope_tables(model_cfg.rope_base, model_cfg.rope_source_head_dim);
 
     // Load weights
     std::string weights_path = datadir + "/weights.bin";

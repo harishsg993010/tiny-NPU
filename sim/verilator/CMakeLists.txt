@@ -305,3 +305,6 @@ target_link_libraries(onnx_resize_pad_sim PRIVATE onnx_sim_verilated)
 # ---- Target 22: MNIST Real-Task Demo (batch inference + trace/perf) ----
 add_executable(mnist_infer tb_mnist_infer.cpp)
 target_link_libraries(mnist_infer PRIVATE onnx_sim_verilated)
+
+add_executable(qwen35_core_sim tb_qwen35_core.cpp)
+target_link_libraries(qwen35_core_sim PRIVATE onnx_sim_verilated)

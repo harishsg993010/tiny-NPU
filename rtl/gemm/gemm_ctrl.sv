@@ -3,8 +3,8 @@
 // Loads A and B matrices from SRAM into internal buffers, then streams
 // staggered data into the systolic array and stores requantized results.
 // Supports M/N/K tiling for dimensions exceeding the 16x16 systolic array.
-// K-tiling uses an external ACC SRAM to accumulate int32 partial sums
-// across K-tiles before final requantization.
+// K-tiling uses an external ACC SRAM to accumulate INT32 or FP32 partial
+// sums across K-tiles before the final output conversion.
 // Supports INT8 and FP16 data types.
 // =============================================================================
 `default_nettype none
@@ -402,7 +402,7 @@ module gemm_ctrl
                         if (last_k_tile) begin
                             if (r_dtype) begin
                                 // Last K-tile FP16: accumulate, convert to FP16, write 2 bytes
-                                automatic logic [31:0] acc_sum = acc_rd_data + sa_acc[store_row[3:0]][store_col[3:0]];
+                                 automatic logic [31:0] acc_sum = fp32_add(acc_rd_data, sa_acc[store_row[3:0]][store_col[3:0]]);
                                 automatic logic [15:0] fp16_val = fp32_to_fp16(acc_sum);
                                 sram_wr_en   = 1'b1;
                                 sram_wr_addr = c_tile_base + ({11'b0, store_row} * (r_N << 1)) + ({11'b0, store_col} << 1) + {15'b0, store_byte};
@@ -423,7 +423,9 @@ module gemm_ctrl
                             // Middle K-tile: accumulate and write back to ACC SRAM
                             acc_wr_en   = 1'b1;
                             acc_wr_addr = acc_elem_addr;
-                            acc_wr_data = acc_rd_data + sa_acc[store_row[3:0]][store_col[3:0]];
+                            acc_wr_data = r_dtype
+                                ? fp32_add(acc_rd_data, sa_acc[store_row[3:0]][store_col[3:0]])
+                                : acc_rd_data + sa_acc[store_row[3:0]][store_col[3:0]];
                         end
                     end
                 end

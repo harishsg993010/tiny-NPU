@@ -42,6 +42,7 @@ package graph_isa_pkg;
     parameter logic [7:0] OP_G_PREFETCH        = 8'h78;
     parameter logic [7:0] OP_G_EW_MIN          = 8'h39;
     parameter logic [7:0] OP_G_EW_MAX          = 8'h3A;
+    parameter logic [7:0] OP_G_FP16_LUT       = 8'h3B;
     parameter logic [7:0] OP_G_CAST            = 8'h7A;
 
     // =========================================================================

@@ -91,16 +91,6 @@ package fp16_utils_pkg;
             return result;
         end
 
-        // Flush denormals to zero
-        if (a_exp == 5'h00) begin
-            result = b;
-            return result;
-        end
-        if (b_exp == 5'h00) begin
-            result = a;
-            return result;
-        end
-
         // Determine which operand is larger (by exponent, then mantissa)
         if (a_exp > b_exp || (a_exp == b_exp && a_mant >= b_mant)) begin
             swap = 1'b0;
@@ -109,11 +99,11 @@ package fp16_utils_pkg;
         end
 
         if (swap) begin
-            lg_sign = b_sign; lg_exp = b_exp; lg_mant = {1'b1, b_mant, 3'b000};
-            sm_sign = a_sign; sm_exp = a_exp; sm_mant = {1'b1, a_mant, 3'b000};
+            lg_sign = b_sign; lg_exp = b_exp == 0 ? 5'd1 : b_exp; lg_mant = {b_exp != 0, b_mant, 3'b000};
+            sm_sign = a_sign; sm_exp = a_exp == 0 ? 5'd1 : a_exp; sm_mant = {a_exp != 0, a_mant, 3'b000};
         end else begin
-            lg_sign = a_sign; lg_exp = a_exp; lg_mant = {1'b1, a_mant, 3'b000};
-            sm_sign = b_sign; sm_exp = b_exp; sm_mant = {1'b1, b_mant, 3'b000};
+            lg_sign = a_sign; lg_exp = a_exp == 0 ? 5'd1 : a_exp; lg_mant = {a_exp != 0, a_mant, 3'b000};
+            sm_sign = b_sign; sm_exp = b_exp == 0 ? 5'd1 : b_exp; sm_mant = {b_exp != 0, b_mant, 3'b000};
         end
 
         exp_diff = lg_exp - sm_exp;
@@ -165,7 +155,7 @@ package fp16_utils_pkg;
 
             // Limit shift so exponent doesn't go below 1
             if (lzc > 0) begin
-                if (res_exp - {3'b000, lzc} < 7'sd1) begin
+                if (res_exp <= $signed({3'b000, lzc})) begin
                     // Would underflow -- shift only as much as possible
                     if (res_exp > 7'sd1) begin
                         sum_mant = sum_mant << (res_exp - 7'sd1);
@@ -179,6 +169,13 @@ package fp16_utils_pkg;
         end
 
         norm_mant = sum_mant[13:0];
+
+        if (res_exp == 7'sd1 && !norm_mant[13]) begin
+            logic [10:0] gradual;
+            gradual = {1'b0, norm_mant[12:3]} +
+                      11'(norm_mant[2] && (norm_mant[1] || norm_mant[0] || norm_mant[3]));
+            return {res_sign, 4'b0, gradual};
+        end
 
         // Rounding (round-to-nearest-even)
         // GRS bits are norm_mant[2:0]
@@ -234,6 +231,22 @@ package fp16_utils_pkg;
     // FP16 multiply: a * b
     // IEEE 754 half-precision multiplication, combinational.
     // ----------------------------------------------------------------
+    function automatic logic [31:0] fp16_product_bits(
+        input logic sign, input logic [4:0] ea, eb, input logic [21:0] product
+    );
+        logic [4:0] leading_zeros;
+        logic [7:0] exponent;
+        logic [21:0] normalized;
+        // A finite nonzero FP16 product is always exactly representable in FP32.
+        leading_zeros = 5'd0;
+        for (int i = 21; i >= 0; i--)
+            if (!product[i] && leading_zeros == 5'(21 - i)) leading_zeros += 5'd1;
+        normalized = product << leading_zeros;
+        exponent = 8'(ea == 0 ? 5'd1 : ea) + 8'(eb == 0 ? 5'd1 : eb)
+                 + 8'd98 - 8'(leading_zeros);
+        return {sign, exponent, normalized[20:0], 2'b0};
+    endfunction
+
     function automatic logic [15:0] fp16_mul(input logic [15:0] a, input logic [15:0] b);
         logic        a_sign, b_sign, res_sign;
         logic [4:0]  a_exp,  b_exp;
@@ -244,9 +257,6 @@ package fp16_utils_pkg;
 
         logic [10:0] a_full, b_full;        // 11-bit mantissa with implicit 1
         logic [21:0] product;               // 22-bit product
-        logic signed [6:0] res_exp;
-        logic [9:0]  final_mant;
-        logic [4:0]  final_exp;
         logic [15:0] result;
 
         // Extract fields
@@ -264,8 +274,8 @@ package fp16_utils_pkg;
         b_is_nan  = (b_exp == 5'h1F) && (b_mant != 10'h0);
         a_is_inf  = (a_exp == 5'h1F) && (a_mant == 10'h0);
         b_is_inf  = (b_exp == 5'h1F) && (b_mant == 10'h0);
-        a_is_zero = (a_exp == 5'h00);  // includes denormals flushed to zero
-        b_is_zero = (b_exp == 5'h00);
+        a_is_zero = (a_exp == 5'h00) && (a_mant == 0);
+        b_is_zero = (b_exp == 5'h00) && (b_mant == 0);
 
         // NaN propagation
         if (a_is_nan || b_is_nan) begin
@@ -291,74 +301,10 @@ package fp16_utils_pkg;
             return result;
         end
 
-        // Normal multiplication
-        a_full = {1'b1, a_mant};
-        b_full = {1'b1, b_mant};
-        product = a_full * b_full; // 22-bit result: range [1.0, ~4.0) in Q1.21 or Q2.20
-
-        // Compute raw exponent: ea + eb - bias
-        res_exp = {2'b00, a_exp} + {2'b00, b_exp} - 7'sd15;
-
-        // Normalize: product is in [1.0*1.0, ~2.0*2.0) = [1.0, ~4.0)
-        // If bit 21 is set, product >= 2.0: shift right and increment exponent
-        if (product[21]) begin
-            // Product in range [2.0, 4.0)
-            // Mantissa bits: product[20:11], GRS from product[10:0]
-            begin
-                logic guard, round_bit, sticky_bit, round_up;
-                guard     = product[10];
-                round_bit = product[9];
-                sticky_bit = |product[8:0];
-                round_up  = guard & (round_bit | sticky_bit | product[11]);
-
-                final_mant = product[20:11];
-                if (round_up) begin
-                    if (final_mant == 10'h3FF) begin
-                        final_mant = 10'h000;
-                        res_exp = res_exp + 7'sd1;
-                    end else begin
-                        final_mant = final_mant + 10'h001;
-                    end
-                end
-            end
-            res_exp = res_exp + 7'sd1;
-        end else begin
-            // Product in range [1.0, 2.0)
-            // Mantissa bits: product[19:10], GRS from product[9:0]
-            begin
-                logic guard, round_bit, sticky_bit, round_up;
-                guard     = product[9];
-                round_bit = product[8];
-                sticky_bit = |product[7:0];
-                round_up  = guard & (round_bit | sticky_bit | product[10]);
-
-                final_mant = product[19:10];
-                if (round_up) begin
-                    if (final_mant == 10'h3FF) begin
-                        final_mant = 10'h000;
-                        res_exp = res_exp + 7'sd1;
-                    end else begin
-                        final_mant = final_mant + 10'h001;
-                    end
-                end
-            end
-        end
-
-        // Overflow
-        if (res_exp >= 7'sd31) begin
-            result = {res_sign, 5'h1F, 10'h0};
-            return result;
-        end
-
-        // Underflow
-        if (res_exp <= 7'sd0) begin
-            result = {res_sign, 15'h0};
-            return result;
-        end
-
-        final_exp = res_exp[4:0];
-        result = {res_sign, final_exp, final_mant};
-        return result;
+        a_full = {a_exp != 0, a_mant};
+        b_full = {b_exp != 0, b_mant};
+        product = a_full * b_full;
+        return fp32_to_fp16(fp16_product_bits(res_sign, a_exp, b_exp, product));
     endfunction
 
 
@@ -533,10 +479,22 @@ package fp16_utils_pkg;
             return result;
         end
 
-        // Underflow -> zero
+        // FP16 subnormal: quantize in units of 2^-24 with ties to even.
         if (fp16_exp_s <= signed'(9'd0)) begin
-            result = {sign, 15'h0};
-            return result;
+            logic [23:0] sig, shifted;
+            logic [10:0] fraction;
+            logic guard, sticky;
+            int distance;
+            if (fp16_exp_s < -9'sd10) return {sign, 15'b0};
+            distance = 14 - int'(fp16_exp_s);
+            sig = {1'b1, fp32_mant};
+            shifted = sig >> distance;
+            guard = sig[distance - 1];
+            sticky = 1'b0;
+            for (int i = 0; i < 23; i++)
+                if (i < distance - 1) sticky |= sig[i];
+            fraction = shifted[10:0] + 11'(guard && (sticky || shifted[0]));
+            return {sign, 4'b0, fraction};
         end
 
         fp16_exp = fp16_exp_s[4:0];
@@ -678,6 +636,64 @@ package fp16_utils_pkg;
         end
 
         return result;
+    endfunction
+
+    // Shared by the FP16 PE accumulator and the GEMM controller's K-tile
+    // merge. Products of FP16 values do not require FP32 subnormals.
+    function automatic logic [31:0] fp32_add(input logic [31:0] x, y);
+        logic [31:0] larger, smaller;
+        logic [7:0] exponent, diff;
+        logic [26:0] a, b;
+        logic [27:0] sum;
+        logic sticky;
+        logic [4:0] leading_zeros;
+
+        if (x[30:23] == 8'hff || y[30:23] == 8'hff) begin
+            if ((x[30:23] == 8'hff && x[22:0] != 0) ||
+                (y[30:23] == 8'hff && y[22:0] != 0) ||
+                (x[30:23] == 8'hff && y[30:23] == 8'hff && x[31] != y[31]))
+                return 32'h7fc00000;
+            return x[30:23] == 8'hff ? x : y;
+        end
+        if (x[30:0] == 0 && y[30:0] == 0)
+            return {x[31] & y[31], 31'b0};
+        if (x[30:0] == 0) return y;
+        if (y[30:0] == 0) return x;
+
+        larger = x[30:0] >= y[30:0] ? x : y;
+        smaller = x[30:0] >= y[30:0] ? y : x;
+        exponent = larger[30:23];
+        diff = exponent - smaller[30:23];
+        a = {1'b1, larger[22:0], 3'b0};
+        b = {1'b1, smaller[22:0], 3'b0};
+        sticky = 1'b0;
+        for (int i = 0; i < 27; i++)
+            if (i < int'(diff)) sticky |= b[i];
+        b >>= diff;
+        b[0] |= sticky;
+        sum = (larger[31] == smaller[31]) ? {1'b0, a} + {1'b0, b} : {1'b0, a} - {1'b0, b};
+        if (sum == 0) return 32'b0;
+        if (sum[27]) begin
+            sticky = sum[0];
+            sum >>= 1;
+            sum[0] |= sticky;
+            exponent += 8'd1;
+        end
+        leading_zeros = 5'd0;
+        for (int i = 26; i >= 0; i--)
+            if (!sum[i] && leading_zeros == 5'(26 - i)) leading_zeros += 5'd1;
+        if (8'(leading_zeros) >= exponent) return {larger[31], 31'b0};
+        sum <<= leading_zeros;
+        exponent -= 8'(leading_zeros);
+        if (sum[2] && (sum[1] || sum[0] || sum[3])) begin
+            sum[27:3] += 25'd1;
+            if (sum[27]) begin
+                sum >>= 1;
+                if (exponent != 8'hff) exponent += 8'd1;
+            end
+        end
+        if (exponent == 8'hff) return {larger[31], 8'hff, 23'b0};
+        return {larger[31], exponent, sum[25:3]};
     endfunction
 
 endpackage

@@ -66,6 +66,7 @@ OP_G_RESIZE_NEAREST = 0x72
 OP_G_PREFETCH       = 0x78
 OP_G_EW_MIN         = 0x39
 OP_G_EW_MAX         = 0x3A
+OP_G_FP16_LUT       = 0x3B
 OP_G_CAST           = 0x7A
 
 # Dtype constants
@@ -340,6 +341,8 @@ class GraphCompiler:
     def _add_tdesc(self, name, ddr_addr, sram_addr, size_bytes, shape, rank=2):
         """Register a tensor descriptor."""
         idx = len(self.tdesc_list)
+        if idx >= 256:
+            raise ValueError('Graph requires more than 256 tensor descriptors')
         self.tdesc_id[name] = idx
         self.tdesc_list.append((name, encode_tdesc(
             ddr_addr, sram_addr, size_bytes, shape, rank)))
@@ -489,15 +492,15 @@ class GraphCompiler:
         output_name = self.graph.output[0].name
         if output_name in self.tdesc_id:
             out_id = self.tdesc_id[output_name]
-            # Update the output tensor descriptor DDR addr to IO base
             out_sram, out_size = self.sram_allocs[output_name]
             out_shape = tensor_shapes.get(output_name, (1,))
-            # Re-create descriptor with IO base
-            self.tdesc_list[out_id] = (output_name, encode_tdesc(
-                DDR_GRAPH_IO_BASE, out_sram, out_size,
-                list(out_shape), len(out_shape)))
-
-            self._emit(encode_instr(OP_G_DMA_STORE, src0=out_id))
+            # Keep earlier LOAD instructions bound to the original DDR address.
+            if output_name not in self.sram_live:
+                self._emit(encode_instr(OP_G_DMA_LOAD, src0=out_id))
+                self.sram_live.add(output_name)
+            store_id = self._add_tdesc(output_name + ':store', DDR_GRAPH_IO_BASE,
+                                       out_sram, out_size, out_shape, len(out_shape))
+            self._emit(encode_instr(OP_G_DMA_STORE, src0=store_id))
             self.output_info = {
                 'name': output_name,
                 'ddr_addr': DDR_GRAPH_IO_BASE,

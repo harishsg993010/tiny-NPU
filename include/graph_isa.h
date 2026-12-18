@@ -45,6 +45,7 @@ static constexpr uint8_t OP_G_RESIZE_NEAREST  = 0x72;
 static constexpr uint8_t OP_G_PREFETCH        = 0x78;
 static constexpr uint8_t OP_G_EW_MIN          = 0x39;
 static constexpr uint8_t OP_G_EW_MAX          = 0x3A;
+static constexpr uint8_t OP_G_FP16_LUT       = 0x3B;
 static constexpr uint8_t OP_G_CAST            = 0x7A;
 
 // Dtype constants
