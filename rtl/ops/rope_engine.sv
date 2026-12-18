@@ -221,12 +221,14 @@ module rope_engine (
     // rot_odd  = (even*sin + odd*cos + 64) >> 7
     // ----------------------------------------------------------------
     always_comb begin
-        rot_even = (16'(signed'(r_even_val)) * 16'(signed'(r_cos_val))
-                  - 16'(signed'(r_odd_val))  * 16'(signed'(r_sin_val))
-                  + 16'sd64) >>> 7;
-        rot_odd  = (16'(signed'(r_even_val)) * 16'(signed'(r_sin_val))
-                  + 16'(signed'(r_odd_val))  * 16'(signed'(r_cos_val))
-                  + 16'sd64) >>> 7;
+        // The odd element and sine arrive from synchronous SRAM during
+        // S_WR_EVEN. Their registered copies are only ready for S_WR_ODD.
+        rot_even = (17'(signed'(r_even_val)) * 17'(signed'(r_cos_val))
+                  - 17'(signed'(sram_rd0_data)) * 17'(signed'(sram_rd1_data))
+                  + 17'sd64) >>> 7;
+        rot_odd  = (17'(signed'(r_even_val)) * 17'(signed'(r_sin_val))
+                  + 17'(signed'(r_odd_val))  * 17'(signed'(r_cos_val))
+                  + 17'sd64) >>> 7;
 
         // Clamp to int8
         if (rot_even > 16'sd127)       rot_even_clamp = 8'sd127;

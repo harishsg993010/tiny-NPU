@@ -92,7 +92,8 @@ module softmax_engine (
     // FP16 internal registers
     // ----------------------------------------------------------------
     logic [15:0] r_max_val_fp16;    // FP16 max value for pass 1
-    logic [15:0] r_sum_val_fp16;    // FP16 sum for pass 2
+    logic [31:0] r_sum_val_fp32;    // Accumulate FP16 exponentials in FP32
+    wire  [15:0] sum_fp16 = fp32_to_fp16(r_sum_val_fp32);
     logic [15:0] r_recip_val_fp16;  // FP16 reciprocal for pass 3
     logic [7:0]  lo_byte;           // Low byte staging for 2-byte SRAM reads
     logic [15:0] fp16_rd_val;       // Assembled FP16 value from 2 reads
@@ -124,7 +125,10 @@ module softmax_engine (
     logic              rsum_din_last;
     logic signed [31:0] rsum_result;
     logic              rsum_valid;
-    logic [15:0]       r_sum_val;  // latched sum (unsigned portion, INT8)
+    logic [23:0]       r_sum_val;  // up to 65535 terms of at most 256
+    logic [3:0]        recip_shift;
+    logic [23:0]       recip_sum;
+    logic [15:0]       int8_exp_term;
 
     // recip_lut
     logic [7:0]        recip_addr;
@@ -169,6 +173,13 @@ module softmax_engine (
         .clk      (clk),
         .addr     (exp_fp16_addr),
         .data_out (exp_fp16_data)
+    );
+
+    logic [15:0] rsqrt_fp16;
+    graph_rsqrt_lut_fp16 u_rsqrt_lut_fp16 (
+        .clk      (clk),
+        .addr     (sum_fp16[15:8]),
+        .data_out (rsqrt_fp16)
     );
 
     reduce_sum u_reduce_sum (
@@ -368,17 +379,21 @@ module softmax_engine (
     end
 
     // ----------------------------------------------------------------
-    // FP16 sum accumulation (pass 2) - inline using fp16_add
+    // FP16 exponentials are exact in FP32, including subnormals. Reuse
+    // the FP16 product normalizer with a second operand of +1.0.
     // ----------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
-            r_sum_val_fp16 <= 16'h0000;
-        else if (state == S_P1_FEED && is_fp16 && r_idx == r_length - 16'd1)
-            r_sum_val_fp16 <= 16'h0000;  // reset sum at end of pass 1
-        else if (!is_fp16 && state == S_P1_WAIT && rmax_valid)
-            r_sum_val_fp16 <= 16'h0000;  // also reset on INT8 path transition (benign)
-        else if (is_fp16 && state == S_P2_FEED)
-            r_sum_val_fp16 <= fp16_add(r_sum_val_fp16, exp_fp16_data);
+            r_sum_val_fp32 <= '0;
+        else if (state == S_IDLE && cmd_valid)
+            r_sum_val_fp32 <= '0;
+        else if (is_fp16 && state == S_P2_FEED && exp_fp16_data[14:0] != 0) begin
+            r_sum_val_fp32 <= fp32_add(r_sum_val_fp32,
+                (exp_fp16_data[14:10] == 5'h1f)
+                    ? {1'b0, 8'hff, exp_fp16_data[9:0], 13'b0}
+                    : fp16_product_bits(1'b0, exp_fp16_data[14:10], 5'd15,
+                                        {1'b0, exp_fp16_data[14:10] != 0, exp_fp16_data[9:0], 10'b0}));
+        end
     end
 
     // ----------------------------------------------------------------
@@ -460,21 +475,38 @@ module softmax_engine (
         return result;
     endfunction
 
+    // Initial reciprocal from rsqrt(x)^2, refined by two Newton steps.
+    // The table is indexed by the high byte of an FP16 value, so the raw
+    // squared result is only a starting point.  Newton refinement brings
+    // the normalized probabilities close to 1/sum for the FP16 path.
+    logic [15:0] recip_guess_fp16, recip_newton1_fp16, recip_newton2_fp16;
+    always_comb begin
+        recip_guess_fp16 = fp16_mul(rsqrt_fp16, rsqrt_fp16);
+        recip_newton1_fp16 = fp16_mul(
+            recip_guess_fp16,
+            fp16_sub(16'h4000, fp16_mul(sum_fp16, recip_guess_fp16))
+        );
+        recip_newton2_fp16 = fp16_mul(
+            recip_newton1_fp16,
+            fp16_sub(16'h4000, fp16_mul(sum_fp16, recip_newton1_fp16))
+        );
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             r_recip_val_fp16 <= 16'h0000;
         else if (state == S_P3_RECIP_WAIT && is_fp16)
-            r_recip_val_fp16 <= q016_to_fp16(recip_data);
+            r_recip_val_fp16 <= recip_newton2_fp16;
     end
 
     // ----------------------------------------------------------------
-    // Latch sum value after pass 2 (take lower 16 bits as Q8.8) - INT8
+    // Retain the full Q8.8 INT8 sum after pass 2.
     // ----------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)
             r_sum_val <= '0;
         else if (rsum_valid)
-            r_sum_val <= rsum_result[15:0];
+            r_sum_val <= rsum_result[23:0];
     end
 
     // ----------------------------------------------------------------
@@ -608,7 +640,7 @@ module softmax_engine (
     // ----------------------------------------------------------------
     // Pass 2: exp + sum
     // ----------------------------------------------------------------
-    // INT8: Subtract max and apply scale, then feed to exp LUT
+    // INT8: Subtract max, then feed the original unscaled exp LUT.
     logic signed [15:0] scaled_diff;
     logic signed [7:0]  exp_input;
 
@@ -642,7 +674,9 @@ module softmax_engine (
     // reduce_sum control (INT8 only)
     assign rsum_start     = (!is_fp16 && state == S_P1_WAIT && rmax_valid);
     assign rsum_din_valid = (!is_fp16 && state == S_P2_FEED);
-    assign rsum_din       = 16'(signed'(exp_data));  // exp output is unsigned Q8.8, treat as int16
+    // A masked position contributes zero, including when valid scores are -128.
+    assign int8_exp_term  = (r_causal_mask_en && r_idx > r_causal_limit) ? 16'd0 : exp_data;
+    assign rsum_din       = signed'(int8_exp_term);
     assign rsum_din_last  = (!is_fp16 && state == S_P2_FEED) && (r_idx == r_length - 16'd1);
 
     // Write exp values to scratch SRAM during pass 2
@@ -654,20 +688,26 @@ module softmax_engine (
         if (is_fp16)
             scratch_wr_data = exp_fp16_data;
         else
-            scratch_wr_data = exp_data;
+            scratch_wr_data = int8_exp_term;
     end
 
     // ----------------------------------------------------------------
     // Pass 3: normalize
     // ----------------------------------------------------------------
     // Drive reciprocal LUT with top 8 bits of sum
-    // INT8: top 8 bits of Q8.8 sum
-    // FP16: top 8 bits of FP16 sum (sign + exponent + top 2 mantissa bits)
+    // INT8: scale long sums into the original reciprocal ROM range and
+    // compensate in the output shift. Short rows keep the existing indexing.
+    // FP16 uses the separate rsqrt table above.
     always_comb begin
-        if (is_fp16)
-            recip_addr = r_sum_val_fp16[15:8];
-        else
-            recip_addr = r_sum_val[15:8];
+        recip_sum = r_sum_val;
+        recip_shift = '0;
+        for (int i = 0; i < 8; i++) begin
+            if (recip_sum > 24'h00ffff) begin
+                recip_sum = recip_sum >> 1;
+                recip_shift = recip_shift + 4'd1;
+            end
+        end
+        recip_addr = recip_sum[15:8];
     end
 
     // Read scratch values during pass 3
@@ -685,7 +725,7 @@ module softmax_engine (
 
     always_comb begin
         norm_product = 32'(scratch_rd_data) * 32'(r_recip_val);
-        norm_trunc = norm_product[31:17];  // >>17 for Q8.24 -> Q0.7
+        norm_trunc = 15'(norm_product >> (5'd17 + {1'b0, recip_shift}));
         // Clamp to [0, 127] since softmax outputs are non-negative
         if (norm_trunc > 15'd127)
             norm_result = 8'sd127;

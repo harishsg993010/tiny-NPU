@@ -207,6 +207,7 @@ module graph_top
     output logic                    graph_busy,
     output logic [31:0]             graph_status,
     output logic [15:0]             graph_pc,
+    output logic                    graph_instr_valid,
     output logic [7:0]              graph_last_op
 );
 
@@ -434,6 +435,7 @@ module graph_top
         .graph_busy    (disp_busy),
         .graph_error   (disp_error),
         .error_code    (disp_error_code),
+        .dbg_instr_valid (graph_instr_valid),
         .dbg_pc        (disp_pc),
         .dbg_last_op   (disp_last_op)
     );
@@ -447,7 +449,7 @@ module graph_top
             done_latch <= 1'b0;
         else if (start)
             done_latch <= 1'b0;
-        else if (disp_done || fetch_done)
+        else if (disp_done)
             done_latch <= 1'b1;
     end
 

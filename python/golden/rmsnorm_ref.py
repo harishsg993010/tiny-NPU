@@ -4,7 +4,7 @@ from .quant import clamp_i8
 from .layernorm_ref import RSQRT_LUT
 
 
-def rmsnorm_fixed(x, gamma=None):
+def rmsnorm_fixed(x, gamma=None, rsqrt_lut=RSQRT_LUT):
     """
     Fixed-point RMSNorm matching RTL.
 
@@ -22,13 +22,17 @@ def rmsnorm_fixed(x, gamma=None):
     for i in range(N):
         sum_sq += np.int64(x[i]) * np.int64(x[i])
 
-    # Divide by N to get E[x^2], with <<8 alignment for Q8.8
-    # Match RTL: restoring divider on (sum_sq << 8) / N
-    rms_val_q8 = int((sum_sq << 8) // N)  # rough Q8.8
-
-    # Extract top 8 bits for rsqrt LUT index (same as layernorm variance indexing)
-    rms_top8 = min((rms_val_q8 >> 8) & 0xFF, 255) if rms_val_q8 > 0 else 0
-    inv_rms = int(RSQRT_LUT[rms_top8])  # Q0.16
+    # Q16.16 mean square, normalized by powers of four to use the high-
+    # precision part of the ROM (entry i represents mean square i * 256).
+    # Compensate inverse RMS by powers of two, with no eight-bit wraparound.
+    mean_q16 = int((sum_sq << 16) // N)
+    normalized_mean = mean_q16
+    inv_shift = 0
+    while 0 < normalized_mean < (1 << 30):
+        normalized_mean <<= 2
+        inv_shift += 1
+    index = normalized_mean >> 24
+    inv_rms = (int(rsqrt_lut[index]) << inv_shift) if mean_q16 else 0
 
     # Apply: out[i] = (x[i] * gamma[i]) * inv_rms >> 16   (fused: multiply gamma first)
     result = np.zeros(N, dtype=np.int8)

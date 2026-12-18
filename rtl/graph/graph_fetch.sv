@@ -43,6 +43,7 @@ module graph_fetch
 
     gf_state_t state;
     logic [15:0] prog_len_r;
+    logic        instr_end;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -53,6 +54,7 @@ module graph_fetch
             rd_addr     <= '0;
             instr_valid <= 1'b0;
             instr_data  <= 128'd0;
+            instr_end   <= 1'b0;
             done        <= 1'b0;
             busy        <= 1'b0;
         end else begin
@@ -86,23 +88,22 @@ module graph_fetch
                     // rd_data (dout_a) is now stable from previous cycle
                     instr_data  <= rd_data;
                     instr_valid <= 1'b1;
-                    // Check for OP_G_END (opcode in bits [7:0])
-                    if (rd_data[7:0] == OP_G_END) begin
-                        state <= GF_DONE;
-                    end else begin
-                        state <= GF_PRESENT;
-                    end
+                    instr_end   <= (rd_data[7:0] == OP_G_END);
+                    state       <= GF_PRESENT;
                 end
 
                 GF_PRESENT: begin
-                    // Wait for downstream to consume
+                    // Wait for downstream to consume, including the END marker.
                     if (instr_ready) begin
                         instr_valid <= 1'b0;
-                        pc          <= pc + 16'd1;
-                        if (pc + 16'd1 >= prog_len_r) begin
+                        if (instr_end) begin
                             state <= GF_DONE;
                         end else begin
-                            state <= GF_READ;
+                            pc <= pc + 16'd1;
+                            if (pc + 16'd1 >= prog_len_r)
+                                state <= GF_DONE;
+                            else
+                                state <= GF_READ;
                         end
                     end
                 end

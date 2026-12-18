@@ -28,6 +28,7 @@ static uint8_t ddr_mem[DDR_SIZE];
 // Helpers
 // =============================================================================
 static std::string g_datadir = "build/graph_cnn";
+static size_t output_bytes = 0;
 
 static bool load_file(const std::string& path, uint8_t* dst, size_t max_size, size_t& actual_size) {
     FILE* f = fopen(path.c_str(), "rb");
@@ -113,6 +114,8 @@ static void handle_dma() {
     uint16_t length    = dut->dma_length;
     bool     store     = dut->dma_direction;
     bool     strided   = dut->dma_strided;
+    if (store && !strided && ddr_addr == DDR_GRAPH_IO_BASE)
+        output_bytes = length;
 
     if (strided) {
         uint32_t stride    = dut->dma_stride;
@@ -147,9 +150,14 @@ static void handle_dma() {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
+    bool structural_only = false;
+    int exit_code = 1;
+    int num_instrs = 0;
     for (int i = 1; i < argc; i++) {
         if (std::string(argv[i]) == "--datadir" && i + 1 < argc) {
             g_datadir = argv[i + 1]; i++;
+        } else if (std::string(argv[i]) == "--structural-only") {
+            structural_only = true;
         }
     }
 
@@ -176,18 +184,19 @@ int main(int argc, char** argv) {
         FILE* f = fopen(path.c_str(), "rb");
         if (f) {
             fseek(f, 0, SEEK_END); size_t sz = ftell(f); fseek(f, 0, SEEK_SET);
-            fread(ddr_mem, 1, std::min(sz, DDR_SIZE), f); fclose(f);
+            size_t got = fread(ddr_mem, 1, std::min(sz, DDR_SIZE), f); fclose(f);
+            if (got != sz) { printf("FAIL: incomplete DDR image\n"); goto cleanup; }
             printf("  Loaded DDR image: %zu bytes\n", sz);
         }
     }
 
-    int num_instrs = load_program(g_datadir + "/program.bin");
+    num_instrs = load_program(g_datadir + "/program.bin");
     if (num_instrs < 0) { printf("FAIL: Could not load program\n"); goto cleanup; }
 
     {
         std::string tdesc_path = g_datadir + "/tdesc.bin";
         FILE* tf = fopen(tdesc_path.c_str(), "rb");
-        if (tf) { fclose(tf); load_tdesc(tdesc_path); }
+        if (tf) { fclose(tf); if (load_tdesc(tdesc_path) < 0) goto cleanup; }
     }
 
     // Start
@@ -210,7 +219,7 @@ int main(int argc, char** argv) {
             }
             if (dut->graph_status & 0x4) {
                 printf("  ERROR detected! Status: 0x%08x\n", dut->graph_status);
-                break;
+                goto cleanup;
             }
         }
         if (!done) { printf("FAIL: Timeout\n"); goto cleanup; }
@@ -222,9 +231,19 @@ int main(int argc, char** argv) {
         size_t golden_sz;
         std::vector<uint8_t> golden(65536);
         FILE* gf = fopen(golden_path.c_str(), "rb");
-        if (gf) {
+        if (structural_only) {
+            if (gf) fclose(gf);
+            printf("PASS: CNN graph execution completed (structural check only)\n");
+            exit_code = 0;
+        } else if (gf) {
             fseek(gf, 0, SEEK_END); golden_sz = ftell(gf); fseek(gf, 0, SEEK_SET);
-            fread(golden.data(), 1, golden_sz, gf); fclose(gf);
+            if (!output_bytes || golden_sz != output_bytes || golden_sz > golden.size() ||
+                fread(golden.data(), 1, golden_sz, gf) != golden_sz) {
+                fclose(gf);
+                printf("FAIL: invalid golden.bin\n");
+                goto cleanup;
+            }
+            fclose(gf);
             printf("  Comparing %zu bytes against golden...\n", golden_sz);
             int mismatches = 0;
             for (size_t i = 0; i < golden_sz; i++) {
@@ -236,11 +255,13 @@ int main(int argc, char** argv) {
                     mismatches++;
                 }
             }
-            if (mismatches == 0) printf("PASS: All %zu bytes match golden!\n", golden_sz);
+            if (mismatches == 0) {
+                printf("PASS: All %zu bytes match golden!\n", golden_sz);
+                exit_code = 0;
+            }
             else printf("FAIL: %d mismatches out of %zu bytes\n", mismatches, golden_sz);
         } else {
-            printf("  No golden file - skipping comparison\n");
-            printf("PASS: CNN graph execution completed\n");
+            printf("FAIL: missing golden.bin (use --structural-only to skip comparison)\n");
         }
     }
 
@@ -248,5 +269,5 @@ cleanup:
     for (int i = 0; i < 20; i++) tick();
     if (tfp) { tfp->close(); delete tfp; }
     delete dut;
-    return 0;
+    return exit_code;
 }

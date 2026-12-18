@@ -268,8 +268,8 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
     std::vector<uint16_t> exp_vals(length);
     int32_t exp_sum = 0;
     for (int i = 0; i < length; i++) {
+        if (causal_mask_en && i > causal_limit) continue;
         int8_t s = scores[i];
-        if (causal_mask_en && i > causal_limit) s = -128;
         int16_t diff = (int16_t)s - (int16_t)max_val;
         if (diff < -128) diff = -128;
         if (diff > 127) diff = 127;
@@ -279,14 +279,15 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
     }
 
     if (exp_sum == 0) { memset(output, 0, length); return; }
-    int sum_top8 = (int)((uint16_t)(exp_sum & 0xFFFF) >> 8);
-    if (sum_top8 > 255) sum_top8 = 255;
+    int recip_shift = 0;
+    while (exp_sum > 0xFFFF) { exp_sum >>= 1; ++recip_shift; }
+    int sum_top8 = exp_sum >> 8;
     if (sum_top8 == 0) sum_top8 = 1;
     uint16_t inv_sum = RECIP_LUT[sum_top8];
 
     for (int i = 0; i < length; i++) {
         uint32_t prod = (uint32_t)exp_vals[i] * (uint32_t)inv_sum;
-        int32_t prob = (int32_t)(prod >> 17);
+        int32_t prob = (int32_t)(prod >> (17 + recip_shift));
         if (prob > 127) prob = 127;
         if (prob < 0) prob = 0;
         output[i] = (int8_t)prob;
@@ -294,7 +295,7 @@ void softmax_golden(const int8_t* scores, int8_t* output, int length,
 }
 
 // =============================================================================
-// C++ RMSNorm Golden (matches RTL rmsnorm_engine.sv exactly)
+// C++ RMSNorm reference (uses a calculated LUT rather than the RTL ROM)
 // =============================================================================
 static uint16_t RSQRT_LUT[256];
 
@@ -308,19 +309,6 @@ void build_rsqrt_lut() {
     }
 }
 
-uint32_t counting_div_unsigned(uint64_t dividend, uint64_t divisor) {
-    uint64_t remainder = dividend;
-    uint32_t quotient = 0;
-    for (int i = 0; i < 32; i++) {
-        quotient <<= 1;
-        if (remainder >= divisor) {
-            remainder -= divisor;
-            quotient |= 1;
-        }
-    }
-    return quotient;
-}
-
 void rmsnorm_golden(const int8_t* input, int8_t* output, int length,
                     const int8_t* gamma) {
     // Pass 1: accumulate sum of x^2 (signed squaring)
@@ -331,13 +319,14 @@ void rmsnorm_golden(const int8_t* input, int8_t* output, int length,
         sum_sq += sq;
     }
 
-    // Division: sum_sq << 8 / length using restoring divider
-    uint64_t dividend = (uint64_t)sum_sq << 8;
-    uint32_t rms_val = counting_div_unsigned(dividend, (uint64_t)length);
-
-    // rsqrt LUT: top 8 bits of rms_val[15:8]
-    uint8_t rsqrt_addr = (uint8_t)((rms_val >> 8) & 0xFF);
-    uint16_t inv_rms = RSQRT_LUT[rsqrt_addr];
+    uint64_t mean_q16 = ((uint64_t)sum_sq << 16) / length;
+    uint64_t normalized_mean = mean_q16;
+    unsigned inv_shift = 0;
+    while (normalized_mean != 0 && normalized_mean < (1ULL << 30)) {
+        normalized_mean <<= 2;
+        ++inv_shift;
+    }
+    uint32_t inv_rms = mean_q16 ? ((uint32_t)RSQRT_LUT[normalized_mean >> 24] << inv_shift) : 0;
 
     // Pass 2: normalize
     for (int i = 0; i < length; i++) {
@@ -346,7 +335,7 @@ void rmsnorm_golden(const int8_t* input, int8_t* output, int length,
 
         // Fused: (x * gamma) * inv_rms >>> 16
         int16_t xg = (int16_t)x * (int16_t)g;
-        int32_t gamma_applied = ((int32_t)xg * (int32_t)(uint32_t)inv_rms) >> 16;
+        int64_t gamma_applied = ((int64_t)xg * inv_rms) >> 16;
 
         // Clamp to int8
         if (gamma_applied > 127) gamma_applied = 127;
@@ -1198,9 +1187,10 @@ int main(int argc, char** argv) {
                 buf[i * cols + j] = (int8_t)sram0_read(base + i * cols + j);
     };
 
-    // 1. RMS1: compare RTL with C++ golden (informational, tolerance=20)
+    // 1. RMS1: allow a one-unit difference for rounded ROM entries.
     auto r_rms1 = verify_matrix("RMS1_out", ADDR_RMS1_OUT, &RMS1_out_gold[0][0],
-                                 SEQ_LEN, HIDDEN, 20);
+                                 SEQ_LEN, HIDDEN, 1);
+    all_pass &= (r_rms1.mismatches == 0);
 
     // 2. Read actual RMS1_out from SRAM
     int8_t actual_rms1[SEQ_LEN][HIDDEN];
@@ -1292,7 +1282,8 @@ int main(int argc, char** argv) {
     for (int r = 0; r < SEQ_LEN; r++)
         rmsnorm_golden(&actual_x2[r][0], &ref_rms2[r][0], HIDDEN, rms2_gamma);
     auto r_rms2 = verify_matrix("RMS2_out", ADDR_RMS2_OUT, &ref_rms2[0][0],
-                                 SEQ_LEN, HIDDEN, 20);
+                                 SEQ_LEN, HIDDEN, 1);
+    all_pass &= (r_rms2.mismatches == 0);
 
     // 8. Read actual RMS2_out -> recompute FFN
     int8_t actual_rms2[SEQ_LEN][HIDDEN];
